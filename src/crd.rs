@@ -27,7 +27,7 @@ fn default_tail_lines() -> i64 {
     100
 }
 
-fn default_scan_interval_seconds() -> u64 {
+fn default_scan_interval_seconds() -> i64 {
     30
 }
 
@@ -84,7 +84,7 @@ pub struct SystemMonitorSpec {
 
     /// Periodic reconciliation interval in seconds.
     #[serde(default = "default_scan_interval_seconds")]
-    pub scan_interval_seconds: u64,
+    pub scan_interval_seconds: i64,
 }
 
 impl Default for SystemMonitorSpec {
@@ -101,17 +101,17 @@ impl Default for SystemMonitorSpec {
 #[derive(Clone, Debug, Default, Deserialize, Serialize, JsonSchema, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct ResourceHealthCount {
-    pub healthy: u32,
-    pub unhealthy: u32,
+    pub healthy: i32,
+    pub unhealthy: i32,
 }
 
 /// Active error counts grouped by severity.
 #[derive(Clone, Debug, Default, Deserialize, Serialize, JsonSchema, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct ErrorSummaryCount {
-    pub critical: u32,
-    pub warning: u32,
-    pub total: u32,
+    pub critical: i32,
+    pub warning: i32,
+    pub total: i32,
 }
 
 /// Observed cluster health summary stored on `SystemMonitor.status`.

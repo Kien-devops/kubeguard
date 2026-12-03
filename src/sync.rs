@@ -56,7 +56,7 @@ pub fn spawn_monitor_loop(
             }
 
             let (monitors, active_spec) = load_active_monitor_spec(&client).await;
-            scan_interval = Duration::from_secs(active_spec.scan_interval_seconds.max(5));
+            scan_interval = Duration::from_secs(active_spec.scan_interval_seconds.max(5) as u64);
 
             let new_snapshot = collect_snapshot(&client, &active_spec).await;
 

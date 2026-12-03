@@ -478,8 +478,9 @@ pub async fn collect_snapshot(client: &Client, spec: &SystemMonitorSpec) -> Moni
             }
         }
 
-        // Check probe Unhealthy events on Running pods if no container crash was already found
-        if issue.is_none() {
+        // Check probe Unhealthy events only when the Pod is not currently fully Ready
+        let all_ready = total_containers > 0 && ready_containers == total_containers;
+        if issue.is_none() && phase == "Running" && !all_ready {
             if let Some(unhealthy_ev) = pod_events
                 .iter()
                 .find(|e| e.reason == "Unhealthy" && e.event_type.as_deref() == Some("Warning"))
@@ -980,11 +981,11 @@ pub async fn collect_snapshot(client: &Client, spec: &SystemMonitorSpec) -> Moni
     let critical_count = errors
         .iter()
         .filter(|e| e.severity == ErrorSeverity::Critical)
-        .count() as u32;
+        .count() as i32;
     let warning_count = errors
         .iter()
         .filter(|e| e.severity == ErrorSeverity::Warning)
-        .count() as u32;
+        .count() as i32;
 
     let status = SystemMonitorStatus {
         nodes: nodes_health,

@@ -81,8 +81,7 @@ spec:
               scanIntervalSeconds:
                 default: 30
                 description: Periodic reconciliation interval in seconds.
-                format: uint64
-                minimum: 0.0
+                format: int64
                 type: integer
             type: object
           status:
@@ -93,16 +92,13 @@ spec:
                 description: Active error counts grouped by severity.
                 properties:
                   critical:
-                    format: uint32
-                    minimum: 0.0
+                    format: int32
                     type: integer
                   total:
-                    format: uint32
-                    minimum: 0.0
+                    format: int32
                     type: integer
                   warning:
-                    format: uint32
-                    minimum: 0.0
+                    format: int32
                     type: integer
                 required:
                 - critical
@@ -116,12 +112,10 @@ spec:
                 description: Healthy vs unhealthy counts for a Kubernetes resource category.
                 properties:
                   healthy:
-                    format: uint32
-                    minimum: 0.0
+                    format: int32
                     type: integer
                   unhealthy:
-                    format: uint32
-                    minimum: 0.0
+                    format: int32
                     type: integer
                 required:
                 - healthy
@@ -131,12 +125,10 @@ spec:
                 description: Healthy vs unhealthy counts for a Kubernetes resource category.
                 properties:
                   healthy:
-                    format: uint32
-                    minimum: 0.0
+                    format: int32
                     type: integer
                   unhealthy:
-                    format: uint32
-                    minimum: 0.0
+                    format: int32
                     type: integer
                 required:
                 - healthy
@@ -146,12 +138,10 @@ spec:
                 description: Healthy vs unhealthy counts for a Kubernetes resource category.
                 properties:
                   healthy:
-                    format: uint32
-                    minimum: 0.0
+                    format: int32
                     type: integer
                   unhealthy:
-                    format: uint32
-                    minimum: 0.0
+                    format: int32
                     type: integer
                 required:
                 - healthy
@@ -161,12 +151,10 @@ spec:
                 description: Healthy vs unhealthy counts for a Kubernetes resource category.
                 properties:
                   healthy:
-                    format: uint32
-                    minimum: 0.0
+                    format: int32
                     type: integer
                   unhealthy:
-                    format: uint32
-                    minimum: 0.0
+                    format: int32
                     type: integer
                 required:
                 - healthy
