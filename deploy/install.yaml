@@ -422,7 +422,7 @@ spec:
           type: RuntimeDefault
       containers:
         - name: kubeguard
-          image: ghcr.io/kubeguard/kubeguard:v0.1.0
+          image: ghcr.io/kien-devops/kubeguard:latest
           imagePullPolicy: IfNotPresent
           ports:
             - name: http
