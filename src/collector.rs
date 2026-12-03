@@ -456,14 +456,9 @@ pub async fn collect_snapshot(client: &Client, spec: &SystemMonitorSpec) -> Moni
                 .and_then(|s| s.message.as_deref())
                 .unwrap_or("Pod was evicted");
             issue = Some((ErrorSeverity::Critical, format!("Evicted: {msg}"), None, false));
-        } else if phase == "Pending" {
-            let sched_reason = pod_events
-                .iter()
-                .find(|e| e.reason == "FailedScheduling")
-                .map(|e| format!("Pending ({})", e.message))
-                .unwrap_or_else(|| "Pod stuck in Pending".to_string());
-            issue = Some((ErrorSeverity::Warning, sched_reason, None, false));
         } else {
+            // Inspect container states first so ImagePullBackOff/ErrImagePull/CreateContainerConfigError
+            // are reported accurately even while pod.status.phase is still "Pending".
             for cs in container_statuses {
                 if let Some((sev, msg)) = inspect_container_state(cs.state.as_ref()) {
                     issue = Some((sev, msg, Some(cs.name.clone()), cs.restart_count > 0));
@@ -475,6 +470,15 @@ pub async fn collect_snapshot(client: &Client, spec: &SystemMonitorSpec) -> Moni
                         break;
                     }
                 }
+            }
+
+            if issue.is_none() && phase == "Pending" {
+                let sched_reason = pod_events
+                    .iter()
+                    .find(|e| e.reason == "FailedScheduling")
+                    .map(|e| format!("Pending ({})", e.message))
+                    .unwrap_or_else(|| "Pod stuck in Pending".to_string());
+                issue = Some((ErrorSeverity::Warning, sched_reason, None, false));
             }
         }
 
