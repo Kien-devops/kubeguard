@@ -1,0 +1,81 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: kubeguard
+  namespace: kubeguard-system
+  labels:
+    app.kubernetes.io/name: kubeguard
+    app.kubernetes.io/part-of: kubeguard
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: kubeguard
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: kubeguard
+    spec:
+      serviceAccountName: kubeguard
+      securityContext:
+        runAsNonRoot: true
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: kubeguard
+          image: ghcr.io/kubeguard/kubeguard:v0.1.0
+          imagePullPolicy: IfNotPresent
+          ports:
+            - name: http
+              containerPort: 8080
+              protocol: TCP
+          env:
+            - name: KUBEGUARD_ADDR
+              value: "0.0.0.0:8080"
+            - name: KUBEGUARD_NAMESPACE
+              valueFrom:
+                fieldRef:
+                  fieldPath: metadata.namespace
+            - name: RUST_LOG
+              value: "info"
+          livenessProbe:
+            httpGet:
+              path: /healthz
+              port: http
+            initialDelaySeconds: 5
+            periodSeconds: 15
+          readinessProbe:
+            httpGet:
+              path: /readyz
+              port: http
+            initialDelaySeconds: 5
+            periodSeconds: 10
+          resources:
+            requests:
+              cpu: 50m
+              memory: 64Mi
+            limits:
+              cpu: 300m
+              memory: 256Mi
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: kubeguard
+  namespace: kubeguard-system
+  labels:
+    app.kubernetes.io/name: kubeguard
+spec:
+  type: ClusterIP
+  selector:
+    app.kubernetes.io/name: kubeguard
+  ports:
+    - name: http
+      port: 80
+      targetPort: http
+      protocol: TCP

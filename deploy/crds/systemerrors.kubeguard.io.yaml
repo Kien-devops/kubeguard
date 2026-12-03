@@ -1,0 +1,114 @@
+apiVersion: apiextensions.k8s.io/v1
+kind: CustomResourceDefinition
+metadata:
+  name: systemerrors.kubeguard.io
+spec:
+  group: kubeguard.io
+  names:
+    categories: []
+    kind: SystemError
+    plural: systemerrors
+    shortNames:
+    - se
+    singular: systemerror
+  scope: Namespaced
+  versions:
+  - additionalPrinterColumns:
+    - jsonPath: .spec.severity
+      name: Severity
+      type: string
+    - jsonPath: .spec.component
+      name: Component
+      type: string
+    - jsonPath: .spec.resourceKind
+      name: Kind
+      type: string
+    - jsonPath: .spec.resourceName
+      name: Resource
+      type: string
+    - jsonPath: .spec.symptom
+      name: Symptom
+      type: string
+    name: v1alpha1
+    schema:
+      openAPIV3Schema:
+        description: Auto-generated derived type for SystemErrorSpec via `CustomResource`
+        properties:
+          spec:
+            description: Spec for the `SystemError` custom resource representing an active cluster error.
+            properties:
+              component:
+                description: High-level Kubernetes subsystem where an error originated.
+                enum:
+                - ControlPlane
+                - Node
+                - Workload
+                - Pod
+                - Network
+                - Storage
+                - Logs
+                type: string
+              events:
+                default: []
+                items:
+                  description: Condensed Kubernetes Event attached to a `SystemError`.
+                  properties:
+                    count:
+                      format: int32
+                      nullable: true
+                      type: integer
+                    eventType:
+                      nullable: true
+                      type: string
+                    lastSeen:
+                      nullable: true
+                      type: string
+                    message:
+                      type: string
+                    reason:
+                      type: string
+                  required:
+                  - message
+                  - reason
+                  type: object
+                type: array
+              logSnippet:
+                nullable: true
+                type: string
+              namespace:
+                nullable: true
+                type: string
+              resourceKind:
+                type: string
+              resourceName:
+                type: string
+              severity:
+                description: Severity level of an extracted `SystemError`.
+                enum:
+                - Critical
+                - Warning
+                type: string
+              suggestedCommands:
+                default: []
+                items:
+                  type: string
+                type: array
+              symptom:
+                type: string
+              timestamp:
+                type: string
+            required:
+            - component
+            - resourceKind
+            - resourceName
+            - severity
+            - symptom
+            - timestamp
+            type: object
+        required:
+        - spec
+        title: SystemError
+        type: object
+    served: true
+    storage: true
+    subresources: {}

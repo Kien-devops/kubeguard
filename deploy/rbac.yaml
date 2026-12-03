@@ -1,0 +1,85 @@
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: kubeguard
+  namespace: kubeguard-system
+  labels:
+    app.kubernetes.io/name: kubeguard
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: kubeguard-readonly-operator
+  labels:
+    app.kubernetes.io/name: kubeguard
+rules:
+  # Core resources (Read-Only; NO secrets access)
+  - apiGroups: [""]
+    resources:
+      - nodes
+      - pods
+      - pods/log
+      - events
+      - services
+      - endpoints
+      - persistentvolumeclaims
+    verbs: ["get", "list", "watch"]
+  # Workloads (Read-Only)
+  - apiGroups: ["apps"]
+    resources:
+      - deployments
+      - replicasets
+      - statefulsets
+      - daemonsets
+    verbs: ["get", "list", "watch"]
+  - apiGroups: ["batch"]
+    resources:
+      - jobs
+    verbs: ["get", "list", "watch"]
+  # Networking & Discovery (Read-Only)
+  - apiGroups: ["discovery.k8s.io"]
+    resources:
+      - endpointslices
+    verbs: ["get", "list", "watch"]
+  - apiGroups: ["networking.k8s.io"]
+    resources:
+      - ingresses
+    verbs: ["get", "list", "watch"]
+  # Optional metrics-server (Read-Only, fail-safe if absent)
+  - apiGroups: ["metrics.k8s.io"]
+    resources:
+      - nodes
+      - pods
+    verbs: ["get", "list", "watch"]
+  # KubeGuard CRDs: read SystemMonitor + update status, full lifecycle on SystemError
+  - apiGroups: ["kubeguard.io"]
+    resources:
+      - systemmonitors
+    verbs: ["get", "list", "watch"]
+  - apiGroups: ["kubeguard.io"]
+    resources:
+      - systemmonitors/status
+    verbs: ["get", "update", "patch"]
+  - apiGroups: ["kubeguard.io"]
+    resources:
+      - systemerrors
+    verbs: ["get", "list", "watch", "create", "update", "patch", "delete"]
+  - apiGroups: ["kubeguard.io"]
+    resources:
+      - systemerrors/status
+    verbs: ["get", "update", "patch"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: kubeguard-readonly-operator
+  labels:
+    app.kubernetes.io/name: kubeguard
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: kubeguard-readonly-operator
+subjects:
+  - kind: ServiceAccount
+    name: kubeguard
+    namespace: kubeguard-system

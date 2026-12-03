@@ -1,0 +1,20 @@
+apiVersion: kubeguard.io/v1alpha1
+kind: SystemMonitor
+metadata:
+  name: cluster-default
+  namespace: kubeguard-system
+spec:
+  namespaces:
+    - "*"
+  scanIntervalSeconds: 30
+  logConfig:
+    fetchPreviousLogs: true
+    tailLines: 100
+    patterns:
+      - "(?i)\\bpanic\\b"
+      - "(?i)\\bOOM\\b|Out of memory"
+      - "(?i)\\bException\\b"
+      - "(?i)\\bFatal\\b"
+      - "ECONNREFUSED"
+      - "HTTP[/ ]+5\\d\\d"
+      - "(?i)\\btimeout\\b|timed out"
