@@ -30,10 +30,14 @@ export default function App() {
   const [sseConnected, setSseConnected] = useState<boolean>(false)
 
   useEffect(() => {
-    fetch('/healthz')
-      .then((res) => res.json())
-      .then((data: HealthResponse) => setHealth(data))
-      .catch(() => setHealth(null))
+    const fetchHealth = () => {
+      fetch('/healthz')
+        .then((res) => res.json())
+        .then((data: HealthResponse) => setHealth(data))
+        .catch(() => setHealth(null))
+    }
+
+    fetchHealth()
 
     const source = new EventSource('/api/events/stream')
     source.onopen = () => setSseConnected(true)
@@ -42,6 +46,9 @@ export default function App() {
       try {
         const parsed = JSON.parse((ev as MessageEvent).data) as MonitorSnapshot
         setSnapshot(parsed)
+        if (parsed.status?.lastUpdated) {
+          setHealth((prev) => (prev?.k8sConnected ? prev : (fetchHealth(), prev)))
+        }
       } catch {
         // Ignore malformed SSE payload
       }
@@ -91,6 +98,16 @@ export default function App() {
               >
                 {sseConnected ? 'LIVE' : 'OFFLINE'}
               </span>
+              {snapshot.activeMonitor && (
+                <span
+                  className="px-2 py-0.5 rounded border border-zinc-800 bg-zinc-950 text-zinc-400"
+                  title={`Active SystemMonitor CR (${snapshot.activeMonitor.namespace}/${snapshot.activeMonitor.name})`}
+                >
+                  CR: {snapshot.activeMonitor.name} ({snapshot.activeMonitor.namespaces.join(',')}) ·{' '}
+                  {snapshot.activeMonitor.scanIntervalSeconds}s
+                  {snapshot.activeMonitor.isLeader ? ' · Leader' : ' · Standby'}
+                </span>
+              )}
             </div>
           </div>
 

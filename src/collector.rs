@@ -26,7 +26,7 @@ use crate::{
     },
     models::{
         make_error_id, ErrorRecord, IngressSummary, MonitorSnapshot, NodeSummary, PodSummary,
-        PvcSummary, ServiceSummary,
+        PvcSummary, ServiceSummary, WorkloadSummary,
     },
 };
 
@@ -367,6 +367,32 @@ pub fn inspect_pod_issue(
     }
 
     if phase == "Pending" {
+        let is_creating = init_statuses
+            .iter()
+            .chain(container_statuses.iter())
+            .any(|cs| {
+                matches!(
+                    cs.state
+                        .as_ref()
+                        .and_then(|s| s.waiting.as_ref())
+                        .and_then(|w| w.reason.as_deref()),
+                    Some("ContainerCreating" | "PodInitializing")
+                )
+            });
+        let has_warning_event = pod_events
+            .iter()
+            .any(|e| e.event_type.as_deref() == Some("Warning"));
+        let within_grace_period = pod
+            .metadata
+            .creation_timestamp
+            .as_ref()
+            .map(|ts| (Utc::now() - ts.0).num_seconds() < 45)
+            .unwrap_or(false);
+
+        if is_creating && !has_warning_event && within_grace_period {
+            return None;
+        }
+
         let sched_reason = pod_events
             .iter()
             .find(|e| e.reason == "FailedScheduling")
@@ -767,6 +793,7 @@ pub async fn collect_snapshot_with_status(
     }
 
     // 3. Workloads (Deployment, StatefulSet, DaemonSet, Job)
+    let mut workload_summaries = Vec::new();
     let deployments = match deployments_res {
         Ok(items) => items,
         Err(err) => {
@@ -783,7 +810,9 @@ pub async fn collect_snapshot_with_status(
         let name = dep.name_any();
         let desired = dep.spec.as_ref().and_then(|s| s.replicas).unwrap_or(1);
         let ready = dep.status.as_ref().and_then(|s| s.ready_replicas).unwrap_or(0);
-        if desired > 0 && ready < desired {
+        let healthy = desired == 0 || ready >= desired;
+        let issue = if !healthy {
+            let symptom = format!("Deployment ready replicas {ready}/{desired}");
             errors.push(ErrorRecord {
                 id: make_error_id("deploy", Some(&ns), &name, "unavailable"),
                 severity: if ready == 0 {
@@ -796,7 +825,7 @@ pub async fn collect_snapshot_with_status(
                 resource_kind: "Deployment".to_string(),
                 resource_name: name.clone(),
                 timestamp: now.clone(),
-                symptom: format!("Deployment ready replicas {ready}/{desired}"),
+                symptom: symptom.clone(),
                 events: lookup_events(&event_index, "Deployment", Some(&ns), &name),
                 log_snippet: None,
                 suggested_commands: vec![
@@ -804,7 +833,19 @@ pub async fn collect_snapshot_with_status(
                     format!("kubectl describe deployment {name} -n {ns}"),
                 ],
             });
-        }
+            Some(symptom)
+        } else {
+            None
+        };
+        workload_summaries.push(WorkloadSummary {
+            kind: "Deployment".to_string(),
+            namespace: ns,
+            name,
+            desired,
+            ready,
+            healthy,
+            issue,
+        });
     }
 
     let statefulsets = match statefulsets_res {
@@ -823,7 +864,9 @@ pub async fn collect_snapshot_with_status(
         let name = sts.name_any();
         let desired = sts.spec.as_ref().and_then(|s| s.replicas).unwrap_or(1);
         let ready = sts.status.as_ref().and_then(|s| s.ready_replicas).unwrap_or(0);
-        if desired > 0 && ready < desired {
+        let healthy = desired == 0 || ready >= desired;
+        let issue = if !healthy {
+            let symptom = format!("StatefulSet ready replicas {ready}/{desired}");
             errors.push(ErrorRecord {
                 id: make_error_id("sts", Some(&ns), &name, "unavailable"),
                 severity: if ready == 0 {
@@ -836,12 +879,24 @@ pub async fn collect_snapshot_with_status(
                 resource_kind: "StatefulSet".to_string(),
                 resource_name: name.clone(),
                 timestamp: now.clone(),
-                symptom: format!("StatefulSet ready replicas {ready}/{desired}"),
+                symptom: symptom.clone(),
                 events: lookup_events(&event_index, "StatefulSet", Some(&ns), &name),
                 log_snippet: None,
                 suggested_commands: vec![format!("kubectl describe statefulset {name} -n {ns}")],
             });
-        }
+            Some(symptom)
+        } else {
+            None
+        };
+        workload_summaries.push(WorkloadSummary {
+            kind: "StatefulSet".to_string(),
+            namespace: ns,
+            name,
+            desired,
+            ready,
+            healthy,
+            issue,
+        });
     }
 
     let daemonsets = match daemonsets_res {
@@ -858,12 +913,24 @@ pub async fn collect_snapshot_with_status(
             continue;
         }
         let name = ds.name_any();
+        let desired = ds
+            .status
+            .as_ref()
+            .map(|s| s.desired_number_scheduled)
+            .unwrap_or(0);
+        let ready = ds
+            .status
+            .as_ref()
+            .map(|s| s.number_ready)
+            .unwrap_or(0);
         let unavailable = ds
             .status
             .as_ref()
             .and_then(|s| s.number_unavailable)
             .unwrap_or(0);
-        if unavailable > 0 {
+        let healthy = unavailable == 0;
+        let issue = if !healthy {
+            let symptom = format!("DaemonSet has {unavailable} unavailable pod(s)");
             errors.push(ErrorRecord {
                 id: make_error_id("ds", Some(&ns), &name, "unavailable"),
                 severity: ErrorSeverity::Warning,
@@ -872,12 +939,24 @@ pub async fn collect_snapshot_with_status(
                 resource_kind: "DaemonSet".to_string(),
                 resource_name: name.clone(),
                 timestamp: now.clone(),
-                symptom: format!("DaemonSet has {unavailable} unavailable pod(s)"),
+                symptom: symptom.clone(),
                 events: lookup_events(&event_index, "DaemonSet", Some(&ns), &name),
                 log_snippet: None,
                 suggested_commands: vec![format!("kubectl describe daemonset {name} -n {ns}")],
             });
-        }
+            Some(symptom)
+        } else {
+            None
+        };
+        workload_summaries.push(WorkloadSummary {
+            kind: "DaemonSet".to_string(),
+            namespace: ns,
+            name,
+            desired,
+            ready,
+            healthy,
+            issue,
+        });
     }
 
     let jobs = match jobs_res {
@@ -894,6 +973,7 @@ pub async fn collect_snapshot_with_status(
             continue;
         }
         let name = job.name_any();
+        let desired = job.spec.as_ref().and_then(|s| s.completions).unwrap_or(1);
         let failed = job.status.as_ref().and_then(|s| s.failed).unwrap_or(0);
         let succeeded = job.status.as_ref().and_then(|s| s.succeeded).unwrap_or(0);
         let has_failed_condition = job
@@ -902,7 +982,9 @@ pub async fn collect_snapshot_with_status(
             .and_then(|s| s.conditions.as_ref())
             .map(|conds| conds.iter().any(|c| c.type_ == "Failed" && c.status == "True"))
             .unwrap_or(false);
-        if has_failed_condition || (failed > 0 && succeeded == 0) {
+        let healthy = !has_failed_condition && !(failed > 0 && succeeded == 0);
+        let issue = if !healthy {
+            let symptom = format!("Job has {failed} failed attempt(s)");
             errors.push(ErrorRecord {
                 id: make_error_id("job", Some(&ns), &name, "failed"),
                 severity: ErrorSeverity::Warning,
@@ -911,12 +993,24 @@ pub async fn collect_snapshot_with_status(
                 resource_kind: "Job".to_string(),
                 resource_name: name.clone(),
                 timestamp: now.clone(),
-                symptom: format!("Job has {failed} failed attempt(s)"),
+                symptom: symptom.clone(),
                 events: lookup_events(&event_index, "Job", Some(&ns), &name),
                 log_snippet: None,
                 suggested_commands: vec![format!("kubectl describe job {name} -n {ns}")],
             });
-        }
+            Some(symptom)
+        } else {
+            None
+        };
+        workload_summaries.push(WorkloadSummary {
+            kind: "Job".to_string(),
+            namespace: ns,
+            name,
+            desired,
+            ready: succeeded,
+            healthy,
+            issue,
+        });
     }
 
     // 4. Network (Services & Ingresses)
@@ -1226,9 +1320,11 @@ pub async fn collect_snapshot_with_status(
             errors,
             nodes: node_summaries,
             pods: pod_summaries,
+            workloads: workload_summaries,
             services: service_summaries,
             ingresses: ingress_summaries,
             pvcs: pvc_summaries,
+            active_monitor: None,
         },
         failed_kinds,
     }

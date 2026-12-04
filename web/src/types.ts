@@ -100,14 +100,34 @@ export interface PvcSummary {
   healthy: boolean
 }
 
+export interface WorkloadSummary {
+  kind: string
+  namespace: string
+  name: string
+  desired: number
+  ready: number
+  healthy: boolean
+  issue?: string
+}
+
+export interface ActiveMonitorInfo {
+  name: string
+  namespace: string
+  namespaces: string[]
+  scanIntervalSeconds: number
+  isLeader: boolean
+}
+
 export interface MonitorSnapshot {
   status: SystemMonitorStatus
   errors: ErrorRecord[]
   nodes: NodeSummary[]
   pods: PodSummary[]
+  workloads?: WorkloadSummary[]
   services: ServiceSummary[]
   ingresses: IngressSummary[]
   pvcs: PvcSummary[]
+  activeMonitor?: ActiveMonitorInfo
 }
 
 export interface ClusterInfo {

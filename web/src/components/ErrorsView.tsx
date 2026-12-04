@@ -1,7 +1,7 @@
-import { useMemo, useState } from 'react'
+import { useEffect, useMemo, useState } from 'react'
 import { Check, Copy, Download, Search, Terminal } from 'lucide-react'
 import type { ErrorComponent, ErrorRecord, ErrorSeverity } from '../types'
-import { copyToClipboard, downloadFile, formatErrorMarkdown } from '../utils/export'
+import { copyToClipboard, downloadFile, formatErrorMarkdown, stripAnsi } from '../utils/export'
 
 interface ErrorsViewProps {
   errors: ErrorRecord[]
@@ -38,6 +38,12 @@ export function ErrorsView({
     }
     return ['all', ...Array.from(set).sort()]
   }, [errors])
+
+  useEffect(() => {
+    if (namespace !== 'all' && !namespaces.includes(namespace)) {
+      setNamespace('all')
+    }
+  }, [namespace, namespaces])
 
   const filtered = useMemo(() => {
     const q = search.trim().toLowerCase()
@@ -308,7 +314,7 @@ export function ErrorsView({
                     Extracted Log Snippet (current / --previous)
                   </h3>
                   <pre className="bg-zinc-950 border border-zinc-800 rounded p-3 font-mono text-xs text-red-200/90 overflow-x-auto whitespace-pre-wrap">
-                    {activeError.logSnippet}
+                    {stripAnsi(activeError.logSnippet)}
                   </pre>
                 </div>
               )}

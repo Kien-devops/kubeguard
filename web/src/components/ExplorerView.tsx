@@ -1,12 +1,13 @@
 import { useCallback, useEffect, useState } from 'react'
 import { RefreshCw } from 'lucide-react'
 import type { ErrorEvent, MonitorSnapshot, PodSummary } from '../types'
+import { stripAnsi } from '../utils/export'
 
 interface ExplorerViewProps {
   snapshot: MonitorSnapshot
 }
 
-type ExplorerTab = 'nodes' | 'pods' | 'network' | 'pvcs'
+type ExplorerTab = 'nodes' | 'pods' | 'workloads' | 'network' | 'pvcs'
 
 interface SelectedResource {
   kind: string
@@ -72,6 +73,7 @@ export function ExplorerView({ snapshot }: ExplorerViewProps) {
           [
             ['nodes', `Nodes (${snapshot.nodes.length})`],
             ['pods', `Pods (${snapshot.pods.length})`],
+            ['workloads', `Workloads (${snapshot.workloads?.length ?? 0})`],
             [
               'network',
               `Services & Ingress (${snapshot.services.length + snapshot.ingresses.length})`,
@@ -184,6 +186,43 @@ export function ExplorerView({ snapshot }: ExplorerViewProps) {
                     </td>
                     <td className="p-3 text-zinc-300">{p.ready}</td>
                     <td className="p-3 text-zinc-300">{p.restarts}</td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          )}
+
+          {subTab === 'workloads' && (
+            <table className="w-full text-left text-xs font-mono">
+              <thead className="bg-zinc-900 text-zinc-400 border-b border-zinc-800">
+                <tr>
+                  <th className="p-3">Kind</th>
+                  <th className="p-3">Namespace</th>
+                  <th className="p-3">Name</th>
+                  <th className="p-3">Ready / Desired</th>
+                  <th className="p-3">Status</th>
+                </tr>
+              </thead>
+              <tbody className="divide-y divide-zinc-800/70">
+                {(snapshot.workloads ?? []).map((w) => (
+                  <tr
+                    key={`${w.kind}/${w.namespace}/${w.name}`}
+                    onClick={() =>
+                      setSelected({ kind: w.kind, namespace: w.namespace, name: w.name })
+                    }
+                    className="hover:bg-zinc-800/50 cursor-pointer"
+                  >
+                    <td className="p-3 text-zinc-400">{w.kind}</td>
+                    <td className="p-3 text-zinc-400">{w.namespace}</td>
+                    <td className="p-3 text-zinc-100">{w.name}</td>
+                    <td className="p-3 text-zinc-300">
+                      {w.ready}/{w.desired}
+                    </td>
+                    <td className="p-3">
+                      <span className={w.healthy ? 'text-emerald-400' : 'text-amber-400'}>
+                        {w.healthy ? 'Healthy' : w.issue ?? 'Degraded'}
+                      </span>
+                    </td>
                   </tr>
                 ))}
               </tbody>
@@ -381,7 +420,7 @@ export function ExplorerView({ snapshot }: ExplorerViewProps) {
                   </div>
                 </div>
                 <pre className="bg-zinc-950 border border-zinc-800 rounded p-3 font-mono text-xs text-zinc-200 max-h-72 overflow-auto whitespace-pre-wrap">
-                  {loadingLogs ? 'Loading logs...' : logs || '(empty)'}
+                  {loadingLogs ? 'Loading logs...' : logs ? stripAnsi(logs) : '(empty)'}
                 </pre>
               </div>
             )}

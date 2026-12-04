@@ -28,7 +28,7 @@ use tracing::{debug, info, warn};
 use crate::{
     collector::collect_snapshot_with_status,
     crd::{SystemError, SystemMonitor, SystemMonitorSpec, SystemMonitorStatus},
-    models::{ErrorRecord, MonitorSnapshot},
+    models::{ActiveMonitorInfo, ErrorRecord, MonitorSnapshot},
 };
 
 const MANAGED_BY_LABEL_KEY: &str = "app.kubernetes.io/managed-by";
@@ -73,10 +73,24 @@ pub fn spawn_monitor_loop(
                 load_active_monitor_spec(&client, &default_namespace).await;
             scan_interval = Duration::from_secs(active_spec.scan_interval_seconds.max(5) as u64);
 
-            let outcome = collect_snapshot_with_status(&client, &active_spec).await;
+            let mut outcome = collect_snapshot_with_status(&client, &active_spec).await;
+            let leader = is_leader.load(Ordering::Relaxed);
+            outcome.snapshot.active_monitor = Some(ActiveMonitorInfo {
+                name: active_monitor
+                    .as_ref()
+                    .map(|m| m.name_any())
+                    .unwrap_or_else(|| "default".to_string()),
+                namespace: active_monitor
+                    .as_ref()
+                    .and_then(|m| m.namespace())
+                    .unwrap_or_else(|| default_namespace.clone()),
+                namespaces: active_spec.namespaces.clone(),
+                scan_interval_seconds: active_spec.scan_interval_seconds,
+                is_leader: leader,
+            });
 
             // Only the elected leader writes SystemError CRs and SystemMonitor status
-            if is_leader.load(Ordering::Relaxed) {
+            if leader {
                 reconcile_system_errors(
                     &client,
                     &default_namespace,

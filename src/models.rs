@@ -152,6 +152,31 @@ pub struct PvcSummary {
     pub healthy: bool,
 }
 
+/// Workload summary (Deployment, StatefulSet, DaemonSet, Job) for Component Explorer.
+#[derive(Clone, Debug, Default, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WorkloadSummary {
+    pub kind: String,
+    pub namespace: String,
+    pub name: String,
+    pub desired: i32,
+    pub ready: i32,
+    pub healthy: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub issue: Option<String>,
+}
+
+/// Active `SystemMonitor` CR metadata & leader status exposed to the UI.
+#[derive(Clone, Debug, Default, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ActiveMonitorInfo {
+    pub name: String,
+    pub namespace: String,
+    pub namespaces: Vec<String>,
+    pub scan_interval_seconds: i64,
+    pub is_leader: bool,
+}
+
 /// Full cluster snapshot produced by each reconciliation cycle.
 #[derive(Clone, Debug, Default, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -160,7 +185,11 @@ pub struct MonitorSnapshot {
     pub errors: Vec<ErrorRecord>,
     pub nodes: Vec<NodeSummary>,
     pub pods: Vec<PodSummary>,
+    #[serde(default)]
+    pub workloads: Vec<WorkloadSummary>,
     pub services: Vec<ServiceSummary>,
     pub ingresses: Vec<IngressSummary>,
     pub pvcs: Vec<PvcSummary>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub active_monitor: Option<ActiveMonitorInfo>,
 }

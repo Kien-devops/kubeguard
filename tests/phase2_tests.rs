@@ -235,3 +235,28 @@ async fn api_events_rejects_invalid_selector_chars() {
 
     assert_eq!(res.status(), StatusCode::BAD_REQUEST);
 }
+
+#[test]
+fn inspect_pod_issue_skips_fresh_container_creating() {
+    use chrono::Utc;
+    use k8s_openapi::apimachinery::pkg::apis::meta::v1::Time;
+
+    let mut fresh_pod = Pod::default();
+    fresh_pod.metadata.creation_timestamp = Some(Time(Utc::now()));
+    fresh_pod.status = Some(PodStatus {
+        phase: Some("Pending".to_string()),
+        container_statuses: Some(vec![ContainerStatus {
+            name: "app".to_string(),
+            state: Some(ContainerState {
+                waiting: Some(ContainerStateWaiting {
+                    reason: Some("ContainerCreating".to_string()),
+                    message: None,
+                }),
+                ..Default::default()
+            }),
+            ..Default::default()
+        }]),
+        ..Default::default()
+    });
+    assert!(inspect_pod_issue(&fresh_pod, &[]).is_none());
+}

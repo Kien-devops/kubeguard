@@ -3,6 +3,7 @@ import {
   AlertTriangle,
   Box,
   Cpu,
+  FileWarning,
   HardDrive,
   Network,
   Server,
@@ -19,8 +20,10 @@ export function OverviewView({ snapshot, onSelectComponentFilter }: OverviewView
   const { status, errors, ingresses } = snapshot
 
   const controlPlaneErrors = errors.filter((e) => e.component === 'ControlPlane').length
+  const podErrors = errors.filter((e) => e.component === 'Pod').length
   const workloadErrors = errors.filter((e) => e.component === 'Workload').length
-  const networkErrors = errors.filter((e) => e.component === 'Network').length
+  const logErrors = errors.filter((e) => e.component === 'Logs').length
+  const healthyIngresses = ingresses.filter((i) => i.healthy).length
   const unhealthyIngresses = ingresses.filter((i) => !i.healthy).length
 
   const cards: Array<{
@@ -52,7 +55,7 @@ export function OverviewView({ snapshot, onSelectComponentFilter }: OverviewView
       component: 'Pod',
       icon: Box,
       healthy: status.pods.healthy,
-      unhealthy: status.pods.unhealthy,
+      unhealthy: podErrors,
       subtitle: 'CrashLoop, OOMKilled, Pending, Probes',
     },
     {
@@ -67,8 +70,8 @@ export function OverviewView({ snapshot, onSelectComponentFilter }: OverviewView
       title: 'Services & Ingress',
       component: 'Network',
       icon: Network,
-      healthy: status.services.healthy,
-      unhealthy: status.services.unhealthy + unhealthyIngresses + (networkErrors > 0 ? 0 : 0),
+      healthy: status.services.healthy + healthyIngresses,
+      unhealthy: status.services.unhealthy + unhealthyIngresses,
       subtitle: `${ingresses.length} ingresses, 0-endpoint & backend checks`,
     },
     {
@@ -78,6 +81,14 @@ export function OverviewView({ snapshot, onSelectComponentFilter }: OverviewView
       healthy: status.pvcs.healthy,
       unhealthy: status.pvcs.unhealthy,
       subtitle: 'Bound vs Pending / Lost',
+    },
+    {
+      title: 'App Logs',
+      component: 'Logs',
+      icon: FileWarning,
+      healthy: logErrors === 0 ? 'Clean' : 'Matches',
+      unhealthy: logErrors,
+      subtitle: 'Regex pattern matches in Running pods',
     },
   ]
 
