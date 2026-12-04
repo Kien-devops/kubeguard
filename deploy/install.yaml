@@ -369,6 +369,11 @@ rules:
     resources:
       - systemerrors/status
     verbs: ["get", "update", "patch"]
+  # Leader election Lease
+  - apiGroups: ["coordination.k8s.io"]
+    resources:
+      - leases
+    verbs: ["get", "list", "watch", "create", "update", "patch"]
 ---
 apiVersion: rbac.authorization.k8s.io/v1
 kind: ClusterRoleBinding

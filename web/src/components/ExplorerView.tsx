@@ -21,9 +21,10 @@ export function ExplorerView({ snapshot }: ExplorerViewProps) {
   const [events, setEvents] = useState<ErrorEvent[]>([])
   const [logs, setLogs] = useState<string>('')
   const [previousLogs, setPreviousLogs] = useState<boolean>(false)
+  const [selectedContainer, setSelectedContainer] = useState<string>('')
   const [loadingLogs, setLoadingLogs] = useState<boolean>(false)
 
-  const fetchDetails = useCallback(async (res: SelectedResource, prev: boolean) => {
+  const fetchDetails = useCallback(async (res: SelectedResource, prev: boolean, container?: string) => {
     const evParams = new URLSearchParams({ kind: res.kind, name: res.name })
     if (res.namespace) evParams.set('namespace', res.namespace)
 
@@ -34,10 +35,18 @@ export function ExplorerView({ snapshot }: ExplorerViewProps) {
 
     if (res.kind === 'Pod' && res.namespace) {
       setLoadingLogs(true)
+      const logParams = new URLSearchParams({
+        previous: String(prev),
+        tail: '120',
+      })
+      const targetContainer = container || res.pod?.containers?.[0]
+      if (targetContainer) {
+        logParams.set('container', targetContainer)
+      }
       fetch(
         `/api/pods/${encodeURIComponent(res.namespace)}/${encodeURIComponent(
           res.name,
-        )}/logs?previous=${prev}&tail=120`,
+        )}/logs?${logParams.toString()}`,
       )
         .then((r) => r.json())
         .then((data: { logs?: string; error?: string }) => {
@@ -52,9 +61,9 @@ export function ExplorerView({ snapshot }: ExplorerViewProps) {
 
   useEffect(() => {
     if (selected) {
-      fetchDetails(selected, previousLogs)
+      fetchDetails(selected, previousLogs, selectedContainer)
     }
-  }, [selected, previousLogs, fetchDetails])
+  }, [selected, previousLogs, selectedContainer, fetchDetails])
 
   return (
     <div className="space-y-4">
@@ -147,14 +156,15 @@ export function ExplorerView({ snapshot }: ExplorerViewProps) {
                 {snapshot.pods.map((p) => (
                   <tr
                     key={`${p.namespace}/${p.name}`}
-                    onClick={() =>
+                    onClick={() => {
+                      setSelectedContainer(p.containers?.[0] ?? '')
                       setSelected({
                         kind: 'Pod',
                         namespace: p.namespace,
                         name: p.name,
                         pod: p,
                       })
-                    }
+                    }}
                     className="hover:bg-zinc-800/50 cursor-pointer"
                   >
                     <td className="p-3 text-zinc-400">{p.namespace}</td>
@@ -308,7 +318,7 @@ export function ExplorerView({ snapshot }: ExplorerViewProps) {
               </div>
               <button
                 type="button"
-                onClick={() => fetchDetails(selected, previousLogs)}
+                onClick={() => fetchDetails(selected, previousLogs, selectedContainer)}
                 className="p-1.5 rounded border border-zinc-700 bg-zinc-950 hover:bg-zinc-800 text-zinc-300"
                 title="Refresh"
               >
@@ -341,19 +351,34 @@ export function ExplorerView({ snapshot }: ExplorerViewProps) {
 
             {selected.kind === 'Pod' && (
               <div>
-                <div className="flex items-center justify-between mb-1.5">
+                <div className="flex flex-wrap items-center justify-between gap-2 mb-1.5">
                   <h4 className="text-xs uppercase tracking-wider text-zinc-400">
                     Container Logs
                   </h4>
-                  <label className="inline-flex items-center gap-1.5 text-xs font-mono text-zinc-300 cursor-pointer">
-                    <input
-                      type="checkbox"
-                      checked={previousLogs}
-                      onChange={(e) => setPreviousLogs(e.target.checked)}
-                      className="accent-slate-400"
-                    />
-                    --previous
-                  </label>
+                  <div className="flex items-center gap-3">
+                    {selected.pod?.containers && selected.pod.containers.length > 1 && (
+                      <select
+                        value={selectedContainer || selected.pod.containers[0]}
+                        onChange={(e) => setSelectedContainer(e.target.value)}
+                        className="bg-zinc-950 border border-zinc-800 rounded px-2 py-0.5 text-xs font-mono text-zinc-200 focus:outline-none focus:border-slate-500"
+                      >
+                        {selected.pod.containers.map((c) => (
+                          <option key={c} value={c}>
+                            {c}
+                          </option>
+                        ))}
+                      </select>
+                    )}
+                    <label className="inline-flex items-center gap-1.5 text-xs font-mono text-zinc-300 cursor-pointer">
+                      <input
+                        type="checkbox"
+                        checked={previousLogs}
+                        onChange={(e) => setPreviousLogs(e.target.checked)}
+                        className="accent-slate-400"
+                      />
+                      --previous
+                    </label>
+                  </div>
                 </div>
                 <pre className="bg-zinc-950 border border-zinc-800 rounded p-3 font-mono text-xs text-zinc-200 max-h-72 overflow-auto whitespace-pre-wrap">
                   {loadingLogs ? 'Loading logs...' : logs || '(empty)'}

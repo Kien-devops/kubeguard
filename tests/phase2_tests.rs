@@ -1,10 +1,15 @@
+use std::sync::Arc;
+
 use axum::{
     body::Body,
     http::{header, Request, StatusCode},
 };
 use http_body_util::BodyExt;
+use k8s_openapi::api::core::v1::{
+    ContainerState, ContainerStateWaiting, ContainerStatus, Pod, PodStatus,
+};
 use kubeguard::{
-    collector::{compile_log_patterns, extract_matching_log_lines},
+    collector::{compile_log_patterns, extract_matching_log_lines, inspect_pod_issue},
     crd::{default_log_patterns, ErrorComponent, ErrorEvent, ErrorSeverity},
     export::render_markdown_report,
     models::{make_error_id, ErrorRecord, MonitorSnapshot},
@@ -96,10 +101,10 @@ async fn api_errors_filtering_and_export_endpoints() {
     let state = AppState::new(None, None, None);
     {
         let mut snap = state.snapshot.write().await;
-        *snap = MonitorSnapshot {
+        *snap = Arc::new(MonitorSnapshot {
             errors: sample_errors(),
             ..Default::default()
-        };
+        });
     }
 
     let app = build_router(state);
@@ -156,4 +161,77 @@ async fn api_errors_filtering_and_export_endpoints() {
     let exported: Vec<ErrorRecord> = serde_json::from_slice(&json_bytes).unwrap();
     assert_eq!(exported.len(), 1);
     assert_eq!(exported[0].severity, ErrorSeverity::Critical);
+}
+
+#[test]
+fn error_id_long_names_do_not_collide() {
+    let id_a = make_error_id(
+        "Pod",
+        Some("very-long-production-namespace"),
+        "extremely-long-microservice-deployment-pod-name-shard-001",
+        "status",
+    );
+    let id_b = make_error_id(
+        "Pod",
+        Some("very-long-production-namespace"),
+        "extremely-long-microservice-deployment-pod-name-shard-002",
+        "status",
+    );
+    assert_ne!(id_a, id_b);
+    assert!(id_a.len() <= 63 && id_b.len() <= 63);
+    assert!(id_a
+        .chars()
+        .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-'));
+}
+
+#[test]
+fn inspect_pod_issue_detects_init_container_and_failed_phase() {
+    let mut init_pod = Pod::default();
+    init_pod.status = Some(PodStatus {
+        phase: Some("Pending".to_string()),
+        init_container_statuses: Some(vec![ContainerStatus {
+            name: "init-db".to_string(),
+            state: Some(ContainerState {
+                waiting: Some(ContainerStateWaiting {
+                    reason: Some("CrashLoopBackOff".to_string()),
+                    message: Some("back-off 10s".to_string()),
+                }),
+                ..Default::default()
+            }),
+            ..Default::default()
+        }]),
+        ..Default::default()
+    });
+    let init_issue = inspect_pod_issue(&init_pod, &[]).expect("should detect init failure");
+    assert_eq!(init_issue.0, ErrorSeverity::Critical);
+    assert!(init_issue.1.contains("init/init-db: CrashLoopBackOff"));
+
+    let mut failed_pod = Pod::default();
+    failed_pod.status = Some(PodStatus {
+        phase: Some("Failed".to_string()),
+        reason: Some("DeadlineExceeded".to_string()),
+        message: Some("Pod was active on the node longer than the specified deadline".to_string()),
+        ..Default::default()
+    });
+    let failed_issue = inspect_pod_issue(&failed_pod, &[]).expect("should detect Failed phase");
+    assert_eq!(failed_issue.0, ErrorSeverity::Critical);
+    assert!(failed_issue.1.contains("DeadlineExceeded"));
+}
+
+#[tokio::test]
+async fn api_events_rejects_invalid_selector_chars() {
+    let state = AppState::new(None, None, None);
+    let app = build_router(state);
+
+    let res = app
+        .oneshot(
+            Request::builder()
+                .uri("/api/events?kind=Pod,status=Running")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+
+    assert_eq!(res.status(), StatusCode::BAD_REQUEST);
 }

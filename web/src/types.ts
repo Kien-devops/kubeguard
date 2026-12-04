@@ -71,6 +71,7 @@ export interface PodSummary {
   restarts: number
   nodeName?: string
   issue?: string
+  containers?: string[]
 }
 
 export interface ServiceSummary {

@@ -1,6 +1,7 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 
 use chrono::Utc;
+use futures::stream::{self, StreamExt};
 use k8s_openapi::api::{
     apps::v1::{DaemonSet, Deployment, StatefulSet},
     batch::v1::Job,
@@ -291,28 +292,209 @@ async fn fetch_pod_log_snippet(
     None
 }
 
+pub struct CollectionOutcome {
+    pub snapshot: MonitorSnapshot,
+    pub failed_kinds: HashSet<String>,
+}
+
+/// Inspect a Pod's status, initContainers, containers, and events to extract an active issue.
+pub fn inspect_pod_issue(
+    pod: &Pod,
+    pod_events: &[ErrorEvent],
+) -> Option<(ErrorSeverity, String, Option<String>, bool)> {
+    let status = pod.status.as_ref()?;
+    let phase = status.phase.as_deref().unwrap_or("Unknown");
+    let reason = status.reason.as_deref().unwrap_or("");
+
+    if reason == "Evicted" {
+        let msg = status
+            .message
+            .as_deref()
+            .unwrap_or("Pod was evicted");
+        return Some((ErrorSeverity::Critical, format!("Evicted: {msg}"), None, false));
+    }
+
+    let init_statuses = status
+        .init_container_statuses
+        .as_deref()
+        .unwrap_or(&[]);
+    let container_statuses = status
+        .container_statuses
+        .as_deref()
+        .unwrap_or(&[]);
+
+    let mut max_sev: Option<ErrorSeverity> = None;
+    let mut symptoms: Vec<String> = Vec::new();
+    let mut first_container: Option<String> = None;
+    let mut any_restarts = false;
+
+    for (is_init, cs) in init_statuses
+        .iter()
+        .map(|c| (true, c))
+        .chain(container_statuses.iter().map(|c| (false, c)))
+    {
+        let found = inspect_container_state(cs.state.as_ref()).or_else(|| {
+            if cs.restart_count > 0 && !cs.ready {
+                inspect_container_state(cs.last_state.as_ref())
+            } else {
+                None
+            }
+        });
+
+        if let Some((sev, msg)) = found {
+            if max_sev != Some(ErrorSeverity::Critical) {
+                max_sev = Some(sev);
+            }
+            if first_container.is_none() && !is_init {
+                first_container = Some(cs.name.clone());
+            } else if first_container.is_none() && is_init {
+                first_container = Some(cs.name.clone());
+            }
+            if cs.restart_count > 0 {
+                any_restarts = true;
+            }
+            let prefix = if is_init {
+                format!("init/{}", cs.name)
+            } else {
+                cs.name.clone()
+            };
+            symptoms.push(format!("{prefix}: {msg}"));
+        }
+    }
+
+    if let Some(sev) = max_sev {
+        return Some((sev, symptoms.join("; "), first_container, any_restarts));
+    }
+
+    if phase == "Pending" {
+        let sched_reason = pod_events
+            .iter()
+            .find(|e| e.reason == "FailedScheduling")
+            .map(|e| format!("Pending ({})", e.message))
+            .unwrap_or_else(|| "Pod stuck in Pending".to_string());
+        return Some((ErrorSeverity::Warning, sched_reason, None, false));
+    }
+
+    if phase == "Failed" {
+        let fail_detail = match (
+            status.reason.as_deref().filter(|s| !s.is_empty()),
+            status.message.as_deref().filter(|s| !s.is_empty()),
+        ) {
+            (Some(r), Some(m)) => format!("Pod Failed ({r}): {m}"),
+            (Some(r), None) => format!("Pod Failed ({r})"),
+            (None, Some(m)) => format!("Pod Failed: {m}"),
+            (None, None) => "Pod is in Failed phase".to_string(),
+        };
+        return Some((ErrorSeverity::Critical, fail_detail, None, false));
+    }
+
+    let total_containers = container_statuses.len();
+    let ready_containers = container_statuses.iter().filter(|c| c.ready).count();
+    let restarts: i32 = container_statuses.iter().map(|c| c.restart_count).sum();
+    let all_ready = total_containers > 0 && ready_containers == total_containers;
+
+    if phase == "Running" && !all_ready {
+        if let Some(unhealthy_ev) = pod_events
+            .iter()
+            .find(|e| e.reason == "Unhealthy" && e.event_type.as_deref() == Some("Warning"))
+        {
+            return Some((
+                ErrorSeverity::Warning,
+                format!("Probe Unhealthy: {}", unhealthy_ev.message),
+                None,
+                restarts > 0,
+            ));
+        }
+    }
+
+    None
+}
+
+async fn fetch_list<K>(client: &Client) -> Result<Vec<K>, kube::Error>
+where
+    K: kube::Resource<DynamicType = ()>
+        + Clone
+        + std::fmt::Debug
+        + serde::de::DeserializeOwned,
+{
+    let api: Api<K> = Api::all(client.clone());
+    api.list(&ListParams::default()).await.map(|l| l.items)
+}
+
+struct LogFetchTask {
+    error_index: Option<usize>,
+    namespace: String,
+    pod_name: String,
+    container: Option<String>,
+    prefer_previous: bool,
+    is_control_plane: bool,
+    pod_events: Vec<ErrorEvent>,
+}
+
 /// Collect cluster health and active errors across Control Plane, Nodes, Workloads/Pods,
 /// Network, Storage, Events, and App Logs.
 pub async fn collect_snapshot(client: &Client, spec: &SystemMonitorSpec) -> MonitorSnapshot {
+    collect_snapshot_with_status(client, spec).await.snapshot
+}
+
+/// Collect cluster health and active errors, also reporting which resource kinds failed to list
+/// so reconciliation can avoid deleting active CRs on partial API failures.
+pub async fn collect_snapshot_with_status(
+    client: &Client,
+    spec: &SystemMonitorSpec,
+) -> CollectionOutcome {
     let now = Utc::now().to_rfc3339();
     let patterns = compile_log_patterns(&spec.log_config.patterns);
+    let mut failed_kinds: HashSet<String> = HashSet::new();
 
-    let events_list = Api::<Event>::all(client.clone())
-        .list(&ListParams::default())
-        .await
-        .map(|l| l.items)
-        .unwrap_or_default();
+    let (
+        events_res,
+        node_metrics,
+        nodes_res,
+        pods_res,
+        deployments_res,
+        statefulsets_res,
+        daemonsets_res,
+        jobs_res,
+        services_res,
+        endpoints_res,
+        ingresses_res,
+        pvcs_res,
+    ) = tokio::join!(
+        fetch_list::<Event>(client),
+        fetch_node_metrics(client),
+        fetch_list::<Node>(client),
+        fetch_list::<Pod>(client),
+        fetch_list::<Deployment>(client),
+        fetch_list::<StatefulSet>(client),
+        fetch_list::<DaemonSet>(client),
+        fetch_list::<Job>(client),
+        fetch_list::<Service>(client),
+        fetch_list::<Endpoints>(client),
+        fetch_list::<Ingress>(client),
+        fetch_list::<PersistentVolumeClaim>(client),
+    );
+
+    let events_list = match events_res {
+        Ok(items) => items,
+        Err(err) => {
+            warn!(kind = "Event", error = %err, "Failed to list Kubernetes Events");
+            Vec::new()
+        }
+    };
     let event_index = build_event_index(&events_list);
 
     let mut errors: Vec<ErrorRecord> = Vec::new();
 
     // 1. Nodes (+ optional metrics-server)
-    let node_metrics = fetch_node_metrics(client).await;
-    let nodes = Api::<Node>::all(client.clone())
-        .list(&ListParams::default())
-        .await
-        .map(|l| l.items)
-        .unwrap_or_default();
+    let nodes = match nodes_res {
+        Ok(items) => items,
+        Err(err) => {
+            warn!(kind = "Node", error = %err, "Failed to list Nodes; preserving existing Node CRs");
+            failed_kinds.insert("Node".to_string());
+            Vec::new()
+        }
+    };
     let mut node_summaries = Vec::with_capacity(nodes.len());
     let mut nodes_health = ResourceHealthCount::default();
 
@@ -417,14 +599,18 @@ pub async fn collect_snapshot(client: &Client, spec: &SystemMonitorSpec) -> Moni
     }
 
     // 2. Pods (Control Plane + Workloads/Pods + Logs)
-    let all_pods = Api::<Pod>::all(client.clone())
-        .list(&ListParams::default())
-        .await
-        .map(|l| l.items)
-        .unwrap_or_default();
+    let all_pods = match pods_res {
+        Ok(items) => items,
+        Err(err) => {
+            warn!(kind = "Pod", error = %err, "Failed to list Pods; preserving existing Pod CRs");
+            failed_kinds.insert("Pod".to_string());
+            Vec::new()
+        }
+    };
 
     let mut pod_summaries = Vec::new();
     let mut pods_health = ResourceHealthCount::default();
+    let mut log_tasks: Vec<LogFetchTask> = Vec::new();
 
     for pod in &all_pods {
         let ns = pod.namespace().unwrap_or_else(|| "default".to_string());
@@ -438,7 +624,6 @@ pub async fn collect_snapshot(client: &Client, spec: &SystemMonitorSpec) -> Moni
         let phase = status
             .and_then(|s| s.phase.clone())
             .unwrap_or_else(|| "Unknown".to_string());
-        let reason = status.and_then(|s| s.reason.as_deref()).unwrap_or("");
         let container_statuses = status
             .and_then(|s| s.container_statuses.as_ref())
             .map(|v| v.as_slice())
@@ -447,56 +632,14 @@ pub async fn collect_snapshot(client: &Client, spec: &SystemMonitorSpec) -> Moni
         let total_containers = container_statuses.len();
         let ready_containers = container_statuses.iter().filter(|c| c.ready).count();
         let restarts: i32 = container_statuses.iter().map(|c| c.restart_count).sum();
+        let container_names: Vec<String> = pod
+            .spec
+            .as_ref()
+            .map(|s| s.containers.iter().map(|c| c.name.clone()).collect())
+            .unwrap_or_default();
 
         let pod_events = lookup_events(&event_index, "Pod", Some(&ns), &name);
-        let mut issue: Option<(ErrorSeverity, String, Option<String>, bool)> = None;
-
-        if reason == "Evicted" {
-            let msg = status
-                .and_then(|s| s.message.as_deref())
-                .unwrap_or("Pod was evicted");
-            issue = Some((ErrorSeverity::Critical, format!("Evicted: {msg}"), None, false));
-        } else {
-            // Inspect container states first so ImagePullBackOff/ErrImagePull/CreateContainerConfigError
-            // are reported accurately even while pod.status.phase is still "Pending".
-            for cs in container_statuses {
-                if let Some((sev, msg)) = inspect_container_state(cs.state.as_ref()) {
-                    issue = Some((sev, msg, Some(cs.name.clone()), cs.restart_count > 0));
-                    break;
-                }
-                if cs.restart_count > 0 && !cs.ready {
-                    if let Some((sev, msg)) = inspect_container_state(cs.last_state.as_ref()) {
-                        issue = Some((sev, msg, Some(cs.name.clone()), true));
-                        break;
-                    }
-                }
-            }
-
-            if issue.is_none() && phase == "Pending" {
-                let sched_reason = pod_events
-                    .iter()
-                    .find(|e| e.reason == "FailedScheduling")
-                    .map(|e| format!("Pending ({})", e.message))
-                    .unwrap_or_else(|| "Pod stuck in Pending".to_string());
-                issue = Some((ErrorSeverity::Warning, sched_reason, None, false));
-            }
-        }
-
-        // Check probe Unhealthy events only when the Pod is not currently fully Ready
-        let all_ready = total_containers > 0 && ready_containers == total_containers;
-        if issue.is_none() && phase == "Running" && !all_ready {
-            if let Some(unhealthy_ev) = pod_events
-                .iter()
-                .find(|e| e.reason == "Unhealthy" && e.event_type.as_deref() == Some("Warning"))
-            {
-                issue = Some((
-                    ErrorSeverity::Warning,
-                    format!("Probe Unhealthy: {}", unhealthy_ev.message),
-                    None,
-                    restarts > 0,
-                ));
-            }
-        }
+        let issue = inspect_pod_issue(pod, &pod_events);
 
         let healthy = issue.is_none() && (phase == "Running" || phase == "Succeeded");
         if healthy {
@@ -508,17 +651,6 @@ pub async fn collect_snapshot(client: &Client, spec: &SystemMonitorSpec) -> Moni
         let issue_text = issue.as_ref().map(|(_, s, _, _)| s.clone());
 
         if let Some((sev, symptom, container_name, has_restarts)) = issue {
-            let log_snippet = fetch_pod_log_snippet(
-                client,
-                &ns,
-                &name,
-                container_name.as_deref(),
-                &spec.log_config,
-                &patterns,
-                has_restarts,
-            )
-            .await;
-
             let component = if control_plane {
                 ErrorComponent::ControlPlane
             } else {
@@ -533,6 +665,7 @@ pub async fn collect_snapshot(client: &Client, spec: &SystemMonitorSpec) -> Moni
                 cmds.push(format!("kubectl logs {name} -n {ns} --previous --tail=100"));
             }
 
+            let error_index = errors.len();
             errors.push(ErrorRecord {
                 id: make_error_id("pod", Some(&ns), &name, "status"),
                 severity: sev,
@@ -543,33 +676,29 @@ pub async fn collect_snapshot(client: &Client, spec: &SystemMonitorSpec) -> Moni
                 timestamp: now.clone(),
                 symptom,
                 events: pod_events,
-                log_snippet,
+                log_snippet: None,
                 suggested_commands: cmds,
             });
+
+            log_tasks.push(LogFetchTask {
+                error_index: Some(error_index),
+                namespace: ns.clone(),
+                pod_name: name.clone(),
+                container: container_name.or_else(|| container_names.first().cloned()),
+                prefer_previous: has_restarts,
+                is_control_plane: control_plane,
+                pod_events: Vec::new(),
+            });
         } else if phase == "Running" && !patterns.is_empty() {
-            // Even for Running pods, check if recent logs contain matching error patterns
-            if let Some(snippet) =
-                fetch_pod_log_snippet(client, &ns, &name, None, &spec.log_config, &patterns, false)
-                    .await
-            {
-                errors.push(ErrorRecord {
-                    id: make_error_id("pod", Some(&ns), &name, "log-error"),
-                    severity: ErrorSeverity::Warning,
-                    component: if control_plane {
-                        ErrorComponent::ControlPlane
-                    } else {
-                        ErrorComponent::Logs
-                    },
-                    namespace: Some(ns.clone()),
-                    resource_kind: "Pod".to_string(),
-                    resource_name: name.clone(),
-                    timestamp: now.clone(),
-                    symptom: "Error pattern detected in container logs".to_string(),
-                    events: pod_events,
-                    log_snippet: Some(snippet),
-                    suggested_commands: vec![format!("kubectl logs {name} -n {ns} --tail=200")],
-                });
-            }
+            log_tasks.push(LogFetchTask {
+                error_index: None,
+                namespace: ns.clone(),
+                pod_name: name.clone(),
+                container: container_names.first().cloned(),
+                prefer_previous: false,
+                is_control_plane: control_plane,
+                pod_events,
+            });
         }
 
         pod_summaries.push(PodSummary {
@@ -580,15 +709,72 @@ pub async fn collect_snapshot(client: &Client, spec: &SystemMonitorSpec) -> Moni
             restarts,
             node_name: pod.spec.as_ref().and_then(|s| s.node_name.clone()),
             issue: issue_text,
+            containers: container_names,
         });
     }
 
+    // Fetch pod logs concurrently with bounded concurrency
+    let log_results: Vec<(LogFetchTask, Option<String>)> = stream::iter(log_tasks)
+        .map(|task| {
+            let client = client.clone();
+            let log_config = &spec.log_config;
+            let patterns = &patterns;
+            async move {
+                let snippet = fetch_pod_log_snippet(
+                    &client,
+                    &task.namespace,
+                    &task.pod_name,
+                    task.container.as_deref(),
+                    log_config,
+                    patterns,
+                    task.prefer_previous,
+                )
+                .await;
+                (task, snippet)
+            }
+        })
+        .buffer_unordered(8)
+        .collect()
+        .await;
+
+    for (task, snippet_opt) in log_results {
+        if let Some(snippet) = snippet_opt {
+            if let Some(idx) = task.error_index {
+                errors[idx].log_snippet = Some(snippet);
+            } else {
+                errors.push(ErrorRecord {
+                    id: make_error_id("pod", Some(&task.namespace), &task.pod_name, "log-error"),
+                    severity: ErrorSeverity::Warning,
+                    component: if task.is_control_plane {
+                        ErrorComponent::ControlPlane
+                    } else {
+                        ErrorComponent::Logs
+                    },
+                    namespace: Some(task.namespace.clone()),
+                    resource_kind: "Pod".to_string(),
+                    resource_name: task.pod_name.clone(),
+                    timestamp: now.clone(),
+                    symptom: "Error pattern detected in container logs".to_string(),
+                    events: task.pod_events,
+                    log_snippet: Some(snippet),
+                    suggested_commands: vec![format!(
+                        "kubectl logs {} -n {} --tail=200",
+                        task.pod_name, task.namespace
+                    )],
+                });
+            }
+        }
+    }
+
     // 3. Workloads (Deployment, StatefulSet, DaemonSet, Job)
-    let deployments = Api::<Deployment>::all(client.clone())
-        .list(&ListParams::default())
-        .await
-        .map(|l| l.items)
-        .unwrap_or_default();
+    let deployments = match deployments_res {
+        Ok(items) => items,
+        Err(err) => {
+            warn!(kind = "Deployment", error = %err, "Failed to list Deployments");
+            failed_kinds.insert("Deployment".to_string());
+            Vec::new()
+        }
+    };
     for dep in deployments {
         let ns = dep.namespace().unwrap_or_else(|| "default".to_string());
         if !namespace_selected(&ns, &spec.namespaces) {
@@ -621,11 +807,14 @@ pub async fn collect_snapshot(client: &Client, spec: &SystemMonitorSpec) -> Moni
         }
     }
 
-    let statefulsets = Api::<StatefulSet>::all(client.clone())
-        .list(&ListParams::default())
-        .await
-        .map(|l| l.items)
-        .unwrap_or_default();
+    let statefulsets = match statefulsets_res {
+        Ok(items) => items,
+        Err(err) => {
+            warn!(kind = "StatefulSet", error = %err, "Failed to list StatefulSets");
+            failed_kinds.insert("StatefulSet".to_string());
+            Vec::new()
+        }
+    };
     for sts in statefulsets {
         let ns = sts.namespace().unwrap_or_else(|| "default".to_string());
         if !namespace_selected(&ns, &spec.namespaces) {
@@ -655,11 +844,14 @@ pub async fn collect_snapshot(client: &Client, spec: &SystemMonitorSpec) -> Moni
         }
     }
 
-    let daemonsets = Api::<DaemonSet>::all(client.clone())
-        .list(&ListParams::default())
-        .await
-        .map(|l| l.items)
-        .unwrap_or_default();
+    let daemonsets = match daemonsets_res {
+        Ok(items) => items,
+        Err(err) => {
+            warn!(kind = "DaemonSet", error = %err, "Failed to list DaemonSets");
+            failed_kinds.insert("DaemonSet".to_string());
+            Vec::new()
+        }
+    };
     for ds in daemonsets {
         let ns = ds.namespace().unwrap_or_else(|| "default".to_string());
         if !namespace_selected(&ns, &spec.namespaces) {
@@ -688,11 +880,14 @@ pub async fn collect_snapshot(client: &Client, spec: &SystemMonitorSpec) -> Moni
         }
     }
 
-    let jobs = Api::<Job>::all(client.clone())
-        .list(&ListParams::default())
-        .await
-        .map(|l| l.items)
-        .unwrap_or_default();
+    let jobs = match jobs_res {
+        Ok(items) => items,
+        Err(err) => {
+            warn!(kind = "Job", error = %err, "Failed to list Jobs");
+            failed_kinds.insert("Job".to_string());
+            Vec::new()
+        }
+    };
     for job in jobs {
         let ns = job.namespace().unwrap_or_else(|| "default".to_string());
         if !namespace_selected(&ns, &spec.namespaces) {
@@ -701,7 +896,13 @@ pub async fn collect_snapshot(client: &Client, spec: &SystemMonitorSpec) -> Moni
         let name = job.name_any();
         let failed = job.status.as_ref().and_then(|s| s.failed).unwrap_or(0);
         let succeeded = job.status.as_ref().and_then(|s| s.succeeded).unwrap_or(0);
-        if failed > 0 && succeeded == 0 {
+        let has_failed_condition = job
+            .status
+            .as_ref()
+            .and_then(|s| s.conditions.as_ref())
+            .map(|conds| conds.iter().any(|c| c.type_ == "Failed" && c.status == "True"))
+            .unwrap_or(false);
+        if has_failed_condition || (failed > 0 && succeeded == 0) {
             errors.push(ErrorRecord {
                 id: make_error_id("job", Some(&ns), &name, "failed"),
                 severity: ErrorSeverity::Warning,
@@ -719,16 +920,23 @@ pub async fn collect_snapshot(client: &Client, spec: &SystemMonitorSpec) -> Moni
     }
 
     // 4. Network (Services & Ingresses)
-    let services = Api::<Service>::all(client.clone())
-        .list(&ListParams::default())
-        .await
-        .map(|l| l.items)
-        .unwrap_or_default();
-    let endpoints_list = Api::<Endpoints>::all(client.clone())
-        .list(&ListParams::default())
-        .await
-        .map(|l| l.items)
-        .unwrap_or_default();
+    let services = match services_res {
+        Ok(items) => items,
+        Err(err) => {
+            warn!(kind = "Service", error = %err, "Failed to list Services");
+            failed_kinds.insert("Service".to_string());
+            Vec::new()
+        }
+    };
+    let endpoints_ok = endpoints_res.is_ok();
+    let endpoints_list = match endpoints_res {
+        Ok(items) => items,
+        Err(err) => {
+            warn!(kind = "Endpoints", error = %err, "Failed to list Endpoints");
+            failed_kinds.insert("Service".to_string());
+            Vec::new()
+        }
+    };
 
     let mut ready_ep_map: HashMap<(String, String), usize> = HashMap::new();
     for ep in endpoints_list {
@@ -786,7 +994,7 @@ pub async fn collect_snapshot(client: &Client, spec: &SystemMonitorSpec) -> Moni
             .map(|m| !m.is_empty())
             .unwrap_or(false);
         let ready_endpoints = ready_ep_map.get(&(ns.clone(), name.clone())).copied().unwrap_or(0);
-        let healthy = !has_selector || svc_type == "ExternalName" || ready_endpoints > 0;
+        let healthy = !endpoints_ok || !has_selector || svc_type == "ExternalName" || ready_endpoints > 0;
 
         if healthy {
             services_health.healthy += 1;
@@ -824,11 +1032,14 @@ pub async fn collect_snapshot(client: &Client, spec: &SystemMonitorSpec) -> Moni
         });
     }
 
-    let ingresses = Api::<Ingress>::all(client.clone())
-        .list(&ListParams::default())
-        .await
-        .map(|l| l.items)
-        .unwrap_or_default();
+    let ingresses = match ingresses_res {
+        Ok(items) => items,
+        Err(err) => {
+            warn!(kind = "Ingress", error = %err, "Failed to list Ingresses");
+            failed_kinds.insert("Ingress".to_string());
+            Vec::new()
+        }
+    };
     let mut ingress_summaries = Vec::new();
 
     for ing in &ingresses {
@@ -851,7 +1062,9 @@ pub async fn collect_snapshot(client: &Client, spec: &SystemMonitorSpec) -> Moni
                             let target_svc = &svc_backend.name;
                             let port_exists = match service_ports.get(&(ns.clone(), target_svc.clone())) {
                                 None => {
-                                    missing_backends.push(format!("Service '{target_svc}' not found"));
+                                    if !failed_kinds.contains("Service") {
+                                        missing_backends.push(format!("Service '{target_svc}' not found"));
+                                    }
                                     continue;
                                 }
                                 Some(ports) => {
@@ -917,11 +1130,14 @@ pub async fn collect_snapshot(client: &Client, spec: &SystemMonitorSpec) -> Moni
     }
 
     // 5. Storage (PVCs)
-    let pvcs = Api::<PersistentVolumeClaim>::all(client.clone())
-        .list(&ListParams::default())
-        .await
-        .map(|l| l.items)
-        .unwrap_or_default();
+    let pvcs = match pvcs_res {
+        Ok(items) => items,
+        Err(err) => {
+            warn!(kind = "PersistentVolumeClaim", error = %err, "Failed to list PVCs");
+            failed_kinds.insert("PersistentVolumeClaim".to_string());
+            Vec::new()
+        }
+    };
     let mut pvc_summaries = Vec::new();
     let mut pvcs_health = ResourceHealthCount::default();
 
@@ -1004,13 +1220,16 @@ pub async fn collect_snapshot(client: &Client, spec: &SystemMonitorSpec) -> Moni
         last_updated: Some(now),
     };
 
-    MonitorSnapshot {
-        status,
-        errors,
-        nodes: node_summaries,
-        pods: pod_summaries,
-        services: service_summaries,
-        ingresses: ingress_summaries,
-        pvcs: pvc_summaries,
+    CollectionOutcome {
+        snapshot: MonitorSnapshot {
+            status,
+            errors,
+            nodes: node_summaries,
+            pods: pod_summaries,
+            services: service_summaries,
+            ingresses: ingress_summaries,
+            pvcs: pvc_summaries,
+        },
+        failed_kinds,
     }
 }

@@ -64,7 +64,19 @@ pub fn make_error_id(kind: &str, namespace: Option<&str>, name: &str, code: &str
     if trimmed.len() <= 63 {
         trimmed.to_string()
     } else {
-        trimmed[..63].trim_end_matches('-').to_string()
+        // Append a deterministic 8-char hex hash suffix when truncating to avoid CR name collisions.
+        let mut hash: u64 = 0xcbf29ce484222325;
+        for b in raw.as_bytes() {
+            hash ^= u64::from(*b);
+            hash = hash.wrapping_mul(0x100000001b3);
+        }
+        let folded = ((hash >> 32) ^ hash) as u32;
+        let prefix = trimmed[..54].trim_end_matches('-');
+        if prefix.is_empty() {
+            format!("se-{folded:08x}")
+        } else {
+            format!("{prefix}-{folded:08x}")
+        }
     }
 }
 
@@ -98,6 +110,8 @@ pub struct PodSummary {
     pub node_name: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub issue: Option<String>,
+    #[serde(default)]
+    pub containers: Vec<String>,
 }
 
 /// Service summary for Component Explorer.

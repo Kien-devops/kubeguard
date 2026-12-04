@@ -37,8 +37,8 @@ pub struct AppState {
     pub k8s_client: Arc<RwLock<Option<ClientState>>>,
     pub cluster_info: Arc<RwLock<Option<ClusterConnectionInfo>>>,
     pub last_k8s_error: Arc<RwLock<Option<String>>>,
-    pub snapshot: Arc<RwLock<MonitorSnapshot>>,
-    pub updates_tx: broadcast::Sender<MonitorSnapshot>,
+    pub snapshot: Arc<RwLock<Arc<MonitorSnapshot>>>,
+    pub updates_tx: broadcast::Sender<Arc<MonitorSnapshot>>,
 }
 
 pub type ClientState = kube::Client;
@@ -54,7 +54,7 @@ impl AppState {
             k8s_client: Arc::new(RwLock::new(k8s_client)),
             cluster_info: Arc::new(RwLock::new(cluster_info)),
             last_k8s_error: Arc::new(RwLock::new(last_k8s_error)),
-            snapshot: Arc::new(RwLock::new(MonitorSnapshot::default())),
+            snapshot: Arc::new(RwLock::new(Arc::new(MonitorSnapshot::default()))),
             updates_tx,
         }
     }
@@ -306,7 +306,22 @@ async fn api_errors_export(
 
 async fn api_resources(State(state): State<AppState>) -> impl IntoResponse {
     let snap = state.snapshot.read().await.clone();
-    Json(snap)
+    match serde_json::to_vec(&*snap) {
+        Ok(bytes) => (
+            StatusCode::OK,
+            [(
+                header::CONTENT_TYPE,
+                HeaderValue::from_static("application/json"),
+            )],
+            bytes,
+        )
+            .into_response(),
+        Err(err) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(serde_json::json!({ "error": err.to_string() })),
+        )
+            .into_response(),
+    }
 }
 
 async fn api_events_stream(
@@ -318,7 +333,7 @@ async fn api_events_stream(
     let stream = stream::unfold((true, snapshot_arc, rx), |(first, snap_arc, mut rx)| async move {
         if first {
             let current = snap_arc.read().await.clone();
-            let data = serde_json::to_string(&current).unwrap_or_else(|_| "{}".to_string());
+            let data = serde_json::to_string(&*current).unwrap_or_else(|_| "{}".to_string());
             let event = SseEvent::default().event("snapshot").data(data);
             return Some((Ok(event), (false, snap_arc, rx)));
         }
@@ -327,13 +342,13 @@ async fn api_events_stream(
             match rx.recv().await {
                 Ok(next_snap) => {
                     let data =
-                        serde_json::to_string(&next_snap).unwrap_or_else(|_| "{}".to_string());
+                        serde_json::to_string(&*next_snap).unwrap_or_else(|_| "{}".to_string());
                     let event = SseEvent::default().event("snapshot").data(data);
                     return Some((Ok(event), (false, snap_arc, rx)));
                 }
                 Err(broadcast::error::RecvError::Lagged(_)) => {
                     let current = snap_arc.read().await.clone();
-                    let data = serde_json::to_string(&current).unwrap_or_else(|_| "{}".to_string());
+                    let data = serde_json::to_string(&*current).unwrap_or_else(|_| "{}".to_string());
                     let event = SseEvent::default().event("snapshot").data(data);
                     return Some((Ok(event), (false, snap_arc, rx)));
                 }
@@ -345,10 +360,40 @@ async fn api_events_stream(
     Sse::new(stream).keep_alive(KeepAlive::new().interval(Duration::from_secs(15)))
 }
 
+fn is_valid_selector_value(val: &str) -> bool {
+    !val.is_empty()
+        && val.len() <= 253
+        && val
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
+}
+
 async fn api_resource_events(
     State(state): State<AppState>,
     Query(query): Query<EventsQuery>,
 ) -> impl IntoResponse {
+    let mut selectors = Vec::new();
+    if let Some(kind) = query.kind.as_deref().filter(|s| !s.is_empty()) {
+        if !is_valid_selector_value(kind) {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(serde_json::json!({ "error": "Invalid 'kind' query parameter" })),
+            )
+                .into_response();
+        }
+        selectors.push(format!("involvedObject.kind={kind}"));
+    }
+    if let Some(name) = query.name.as_deref().filter(|s| !s.is_empty()) {
+        if !is_valid_selector_value(name) {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(serde_json::json!({ "error": "Invalid 'name' query parameter" })),
+            )
+                .into_response();
+        }
+        selectors.push(format!("involvedObject.name={name}"));
+    }
+
     let client = match state.k8s_client.read().await.clone() {
         Some(c) => c,
         None => return (StatusCode::SERVICE_UNAVAILABLE, Json(Vec::<ErrorEvent>::new())).into_response(),
@@ -358,14 +403,6 @@ async fn api_resource_events(
         Some(ns) if !ns.is_empty() && ns != "cluster" => Api::namespaced(client, ns),
         _ => Api::all(client),
     };
-
-    let mut selectors = Vec::new();
-    if let Some(kind) = query.kind.as_deref().filter(|s| !s.is_empty()) {
-        selectors.push(format!("involvedObject.kind={kind}"));
-    }
-    if let Some(name) = query.name.as_deref().filter(|s| !s.is_empty()) {
-        selectors.push(format!("involvedObject.name={name}"));
-    }
 
     let lp = if selectors.is_empty() {
         ListParams::default()
