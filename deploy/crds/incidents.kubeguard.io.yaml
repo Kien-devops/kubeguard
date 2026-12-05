@@ -1,0 +1,141 @@
+apiVersion: apiextensions.k8s.io/v1
+kind: CustomResourceDefinition
+metadata:
+  name: incidents.kubeguard.io
+spec:
+  group: kubeguard.io
+  names:
+    categories: []
+    kind: Incident
+    plural: incidents
+    shortNames:
+    - inc
+    singular: incident
+  scope: Namespaced
+  versions:
+  - additionalPrinterColumns:
+    - jsonPath: .spec.severity
+      name: Severity
+      type: string
+    - jsonPath: .spec.phase
+      name: Phase
+      type: string
+    - jsonPath: .spec.confidence
+      name: Confidence
+      type: integer
+    - jsonPath: .spec.title
+      name: Title
+      type: string
+    name: v1alpha1
+    schema:
+      openAPIV3Schema:
+        description: Auto-generated derived type for IncidentSpec via `CustomResource`
+        properties:
+          spec:
+            description: Spec for the `Incident` custom resource grouping related findings and RCA output.
+            properties:
+              confidence:
+                format: int32
+                type: integer
+              evidenceCount:
+                format: int32
+                type: integer
+              findingRefs:
+                default: []
+                items:
+                  type: string
+                type: array
+              fingerprint:
+                type: string
+              namespace:
+                nullable: true
+                type: string
+              phase:
+                default: Open
+                description: Phase of a grouped `Incident`.
+                enum:
+                - Open
+                - Investigating
+                - Mitigated
+                - Resolved
+                type: string
+              recommendedActions:
+                default: []
+                items:
+                  type: string
+                type: array
+              relatedResources:
+                default: []
+                items:
+                  description: Reference to a Kubernetes resource related to a finding or incident.
+                  properties:
+                    kind:
+                      type: string
+                    name:
+                      type: string
+                    namespace:
+                      nullable: true
+                      type: string
+                    role:
+                      nullable: true
+                      type: string
+                  required:
+                  - kind
+                  - name
+                  type: object
+                type: array
+              rootCauseCandidates:
+                default: []
+                items:
+                  description: A deterministic root-cause candidate produced by the RCA engine.
+                  properties:
+                    confidence:
+                      description: Confidence score 0..=100.
+                      format: int32
+                      type: integer
+                    evidence:
+                      default: []
+                      items:
+                        type: string
+                      type: array
+                    explanation:
+                      type: string
+                    ruleId:
+                      type: string
+                    summary:
+                      type: string
+                  required:
+                  - confidence
+                  - explanation
+                  - ruleId
+                  - summary
+                  type: object
+                type: array
+              severity:
+                description: Severity level of an extracted `SystemError` or `Incident`.
+                enum:
+                - Critical
+                - Warning
+                type: string
+              timelineEnd:
+                type: string
+              timelineStart:
+                type: string
+              title:
+                type: string
+            required:
+            - confidence
+            - evidenceCount
+            - fingerprint
+            - severity
+            - timelineEnd
+            - timelineStart
+            - title
+            type: object
+        required:
+        - spec
+        title: Incident
+        type: object
+    served: true
+    storage: true
+    subresources: {}

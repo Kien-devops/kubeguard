@@ -14,7 +14,10 @@ pub fn render_markdown_report(errors: &[ErrorRecord]) -> String {
     }
 
     let _ = writeln!(out, "\n## Summary\n");
-    let _ = writeln!(out, "| Severity | Component | Resource | Namespace | Symptom |");
+    let _ = writeln!(
+        out,
+        "| Severity | Component | Resource | Namespace | Symptom |"
+    );
     let _ = writeln!(out, "| :--- | :--- | :--- | :--- | :--- |");
     for err in errors {
         let ns = err.namespace.as_deref().unwrap_or("cluster");

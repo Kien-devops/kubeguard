@@ -40,6 +40,18 @@ fn sample_errors() -> Vec<ErrorRecord> {
                 "kubectl describe pod checkout-api-7f9b -n payments".to_string(),
                 "kubectl logs checkout-api-7f9b -n payments --previous --tail=100".to_string(),
             ],
+            fingerprint: None,
+            first_seen: None,
+            last_seen: None,
+            occurrences: None,
+            resolved_at: None,
+            status: None,
+            confidence: None,
+            impact: None,
+            evidence_refs: vec![],
+            related_resources: vec![],
+            recommended_actions: vec![],
+            runbook_url: None,
         },
         ErrorRecord {
             id: make_error_id("svc", Some("default"), "web-frontend", "no-endpoints"),
@@ -53,6 +65,18 @@ fn sample_errors() -> Vec<ErrorRecord> {
             events: vec![],
             log_snippet: None,
             suggested_commands: vec!["kubectl describe svc web-frontend -n default".to_string()],
+            fingerprint: None,
+            first_seen: None,
+            last_seen: None,
+            occurrences: None,
+            resolved_at: None,
+            status: None,
+            confidence: None,
+            impact: None,
+            evidence_refs: vec![],
+            related_resources: vec![],
+            recommended_actions: vec![],
+            runbook_url: None,
         },
     ]
 }
@@ -186,33 +210,39 @@ fn error_id_long_names_do_not_collide() {
 
 #[test]
 fn inspect_pod_issue_detects_init_container_and_failed_phase() {
-    let mut init_pod = Pod::default();
-    init_pod.status = Some(PodStatus {
-        phase: Some("Pending".to_string()),
-        init_container_statuses: Some(vec![ContainerStatus {
-            name: "init-db".to_string(),
-            state: Some(ContainerState {
-                waiting: Some(ContainerStateWaiting {
-                    reason: Some("CrashLoopBackOff".to_string()),
-                    message: Some("back-off 10s".to_string()),
+    let init_pod = Pod {
+        status: Some(PodStatus {
+            phase: Some("Pending".to_string()),
+            init_container_statuses: Some(vec![ContainerStatus {
+                name: "init-db".to_string(),
+                state: Some(ContainerState {
+                    waiting: Some(ContainerStateWaiting {
+                        reason: Some("CrashLoopBackOff".to_string()),
+                        message: Some("back-off 10s".to_string()),
+                    }),
+                    ..Default::default()
                 }),
                 ..Default::default()
-            }),
+            }]),
             ..Default::default()
-        }]),
+        }),
         ..Default::default()
-    });
+    };
     let init_issue = inspect_pod_issue(&init_pod, &[]).expect("should detect init failure");
     assert_eq!(init_issue.0, ErrorSeverity::Critical);
     assert!(init_issue.1.contains("init/init-db: CrashLoopBackOff"));
 
-    let mut failed_pod = Pod::default();
-    failed_pod.status = Some(PodStatus {
-        phase: Some("Failed".to_string()),
-        reason: Some("DeadlineExceeded".to_string()),
-        message: Some("Pod was active on the node longer than the specified deadline".to_string()),
+    let failed_pod = Pod {
+        status: Some(PodStatus {
+            phase: Some("Failed".to_string()),
+            reason: Some("DeadlineExceeded".to_string()),
+            message: Some(
+                "Pod was active on the node longer than the specified deadline".to_string(),
+            ),
+            ..Default::default()
+        }),
         ..Default::default()
-    });
+    };
     let failed_issue = inspect_pod_issue(&failed_pod, &[]).expect("should detect Failed phase");
     assert_eq!(failed_issue.0, ErrorSeverity::Critical);
     assert!(failed_issue.1.contains("DeadlineExceeded"));

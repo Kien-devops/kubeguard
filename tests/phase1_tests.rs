@@ -58,6 +58,18 @@ fn system_error_crd_schema_and_serialization() {
                 "kubectl describe pod api-7f9b -n default".to_string(),
                 "kubectl logs api-7f9b -n default --previous".to_string(),
             ],
+            fingerprint: None,
+            first_seen: None,
+            last_seen: None,
+            occurrences: None,
+            resolved_at: None,
+            status: None,
+            confidence: None,
+            impact: None,
+            evidence_refs: vec![],
+            related_resources: vec![],
+            recommended_actions: vec![],
+            runbook_url: None,
         },
     );
 

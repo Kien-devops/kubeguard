@@ -1,54 +1,73 @@
 import type { ErrorRecord } from '../types'
 
-export function formatErrorMarkdown(err: ErrorRecord): string {
-  const ns = err.namespace ?? 'cluster'
+export function errorsToMarkdown(errors: ErrorRecord[]): string {
   const lines: string[] = [
-    `### [${err.severity}] ${err.resourceKind}/${err.resourceName} (${ns})`,
-    `- **Component:** ${err.component}`,
-    `- **Timestamp:** \`${err.timestamp}\``,
-    `- **Symptom:** ${err.symptom}`,
+    '# KubeGuard System Error Report',
+    '',
+    `- **Total Active Errors:** ${errors.length}`,
+    '',
   ]
 
-  if (err.events.length > 0) {
-    lines.push('', '**Recent Events:**')
-    for (const ev of err.events) {
-      lines.push(`- \`${ev.reason}\` (${ev.eventType ?? 'Normal'}): ${ev.message}`)
+  if (errors.length === 0) {
+    lines.push('All monitored Kubernetes components are healthy.')
+    return lines.join('\n')
+  }
+
+  lines.push('## Summary', '')
+  lines.push('| Severity | Component | Resource | Namespace | Occurrences | Symptom |')
+  lines.push('| :--- | :--- | :--- | :--- | :--- | :--- |')
+  for (const err of errors) {
+    const ns = err.namespace ?? 'cluster'
+    lines.push(
+      `| ${err.severity} | ${err.component} | ${err.resourceKind}/${err.resourceName} | ${ns} | ${err.occurrences ?? 1} | ${err.symptom.replace(/\|/g, '\\|')} |`,
+    )
+  }
+
+  lines.push('', '## Detailed Error Records')
+  for (const err of errors) {
+    const ns = err.namespace ?? 'cluster'
+    lines.push('', `### [${err.severity}] ${err.resourceKind}/${err.resourceName} (${ns})`)
+    lines.push(`- **Component:** ${err.component}`)
+    lines.push(`- **Timestamp:** \`${err.timestamp}\``)
+    if (err.fingerprint) lines.push(`- **Fingerprint:** \`${err.fingerprint}\``)
+    lines.push(`- **Symptom:** ${err.symptom}`)
+
+    if (err.events.length > 0) {
+      lines.push('', '**Recent Events:**')
+      for (const ev of err.events) {
+        lines.push(`- \`${ev.reason}\` (${ev.eventType ?? 'Normal'}): ${ev.message}`)
+      }
     }
-  }
 
-  if (err.logSnippet) {
-    lines.push('', '**Log Snippet:**', '```text', err.logSnippet, '```')
-  }
+    if (err.logSnippet) {
+      lines.push('', '**Log Snippet:**', '```text', err.logSnippet, '```')
+    }
 
-  if (err.suggestedCommands.length > 0) {
-    lines.push('', '**Suggested Commands:**', '```bash', ...err.suggestedCommands, '```')
+    if (err.suggestedCommands.length > 0) {
+      lines.push('', '**Suggested Commands:**', '```bash', ...err.suggestedCommands, '```')
+    }
   }
 
   return lines.join('\n')
 }
 
-export function stripAnsi(text: string): string {
-  // eslint-disable-next-line no-control-regex
-  return text.replace(/\u001b\[[0-9;]*[a-zA-Z]/g, '')
-}
-
-export async function copyToClipboard(text: string): Promise<boolean> {
-  if (typeof navigator !== 'undefined' && navigator.clipboard?.writeText) {
+export async function copyTextSafely(text: string): Promise<boolean> {
+  if (navigator.clipboard && window.isSecureContext) {
     try {
       await navigator.clipboard.writeText(text)
       return true
     } catch {
-      // Fall through to execCommand fallback for non-HTTPS contexts
+      // Fallback below
     }
   }
 
   try {
     const textarea = document.createElement('textarea')
     textarea.value = text
-    textarea.setAttribute('readonly', '')
     textarea.style.position = 'fixed'
     textarea.style.left = '-9999px'
     document.body.appendChild(textarea)
+    textarea.focus()
     textarea.select()
     const ok = document.execCommand('copy')
     document.body.removeChild(textarea)
@@ -56,14 +75,4 @@ export async function copyToClipboard(text: string): Promise<boolean> {
   } catch {
     return false
   }
-}
-
-export function downloadFile(content: string, filename: string, mimeType: string) {
-  const blob = new Blob([content], { type: mimeType })
-  const url = URL.createObjectURL(blob)
-  const a = document.createElement('a')
-  a.href = url
-  a.download = filename
-  a.click()
-  URL.revokeObjectURL(url)
 }

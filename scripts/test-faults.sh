@@ -10,14 +10,14 @@ if [[ "${1:-}" == "--cleanup" ]]; then
   exit 0
 fi
 
-echo "1. Creating namespace ${NAMESPACE} and sample faults..."
+echo "1. Creating namespace ${NAMESPACE} and fault scenarios..."
 kubectl apply -f - <<'EOF'
 apiVersion: v1
 kind: Namespace
 metadata:
   name: kubeguard-test
 ---
-# Fault 1: CrashLoopBackOff Pod with panic/ECONNREFUSED logs for --previous extraction
+# Fault 1: CrashLoopBackOff Pod with panic/ECONNREFUSED logs
 apiVersion: v1
 kind: Pod
 metadata:
@@ -39,7 +39,37 @@ spec:
           echo "$(date -u +%Y-%m-%dT%H:%M:%SZ) panic: failed to connect to primary database"
           exit 1
 ---
-# Fault 2: Service with 0 Ready Endpoints (selector mismatch)
+# Fault 2: Multi-container Pod with failing initContainer and sidecar
+apiVersion: v1
+kind: Pod
+metadata:
+  name: multi-container-fault
+  namespace: kubeguard-test
+spec:
+  initContainers:
+    - name: init-schema
+      image: busybox:1.36
+      command: ["sh", "-c", "echo 'Fatal: schema migration failed'; exit 1"]
+  containers:
+    - name: app
+      image: busybox:1.36
+      command: ["sh", "-c", "sleep 3600"]
+    - name: sidecar
+      image: busybox:1.36
+      command: ["sh", "-c", "echo 'ECONNREFUSED sidecar'; exit 1"]
+---
+# Fault 3: ImagePullBackOff
+apiVersion: v1
+kind: Pod
+metadata:
+  name: bad-image-pod
+  namespace: kubeguard-test
+spec:
+  containers:
+    - name: app
+      image: ghcr.io/nonexistent/invalid-image:does-not-exist
+---
+# Fault 4: Service with 0 Ready Endpoints (selector mismatch)
 apiVersion: v1
 kind: Service
 metadata:
@@ -52,7 +82,7 @@ spec:
     - port: 80
       targetPort: 8080
 ---
-# Fault 3: PVC stuck in Pending (non-existent StorageClass)
+# Fault 5: PVC stuck in Pending (non-existent StorageClass)
 apiVersion: v1
 kind: PersistentVolumeClaim
 metadata:
@@ -65,20 +95,41 @@ spec:
   resources:
     requests:
       storage: 1Gi
+---
+# Fault 6: Failed Job
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: failing-job
+  namespace: kubeguard-test
+spec:
+  backoffLimit: 1
+  template:
+    spec:
+      restartPolicy: Never
+      containers:
+        - name: worker
+          image: busybox:1.36
+          command: ["sh", "-c", "echo 'Exception: batch job failed'; exit 1"]
 EOF
 
-echo "2. Waiting 20s for Pod restart & KubeGuard reconciliation..."
-sleep 20
+echo "2. Waiting 25s for Pod restarts & KubeGuard reconciliation..."
+sleep 25
 
-echo "3. Checking SystemError CRs in ${NAMESPACE}:"
+echo "3. Checking SystemError & Incident CRs in ${NAMESPACE}:"
 kubectl get systemerrors -n "${NAMESPACE}" || true
+kubectl get incidents -n "${NAMESPACE}" || true
 
 echo ""
 echo "4. Fetching JSON errors from ${KUBEGUARD_URL}/api/errors?namespace=${NAMESPACE}:"
 curl -sS "${KUBEGUARD_URL}/api/errors?namespace=${NAMESPACE}" | head -c 1200 || true
 echo ""
 echo ""
-echo "5. Export Markdown report sample:"
+echo "5. Fetching Incidents from ${KUBEGUARD_URL}/api/incidents?namespace=${NAMESPACE}:"
+curl -sS "${KUBEGUARD_URL}/api/incidents?namespace=${NAMESPACE}" | head -c 1200 || true
+echo ""
+echo ""
+echo "6. Export Markdown report sample:"
 curl -sS "${KUBEGUARD_URL}/api/errors/export?format=md&namespace=${NAMESPACE}" | head -n 40 || true
 echo ""
 echo "Run '$0 --cleanup' when finished."

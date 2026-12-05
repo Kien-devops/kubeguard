@@ -1,8 +1,15 @@
-pub mod collector;
+pub mod api;
+pub mod collectors;
 pub mod crd;
 pub mod error;
 pub mod export;
 pub mod k8s;
+pub mod lifecycle;
+pub mod metrics;
 pub mod models;
-pub mod server;
+pub mod rca;
 pub mod sync;
+pub mod validation;
+
+pub use api as server;
+pub use collectors as collector;

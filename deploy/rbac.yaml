@@ -68,6 +68,22 @@ rules:
     resources:
       - systemerrors/status
     verbs: ["get", "update", "patch"]
+  - apiGroups: ["kubeguard.io"]
+    resources:
+      - incidents
+    verbs: ["get", "list", "watch", "create", "update", "patch", "delete"]
+  - apiGroups: ["kubeguard.io"]
+    resources:
+      - incidents/status
+    verbs: ["get", "update", "patch"]
+  - apiGroups: ["kubeguard.io"]
+    resources:
+      - remediationruns
+    verbs: ["get", "list", "watch"]
+  - apiGroups: ["kubeguard.io"]
+    resources:
+      - remediationruns/status
+    verbs: ["get", "update", "patch"]
   # Leader election Lease
   - apiGroups: ["coordination.k8s.io"]
     resources:

@@ -26,6 +26,9 @@ spec:
     - jsonPath: .spec.resourceName
       name: Resource
       type: string
+    - jsonPath: .spec.status
+      name: Status
+      type: string
     - jsonPath: .spec.symptom
       name: Symptom
       type: string
@@ -35,7 +38,7 @@ spec:
         description: Auto-generated derived type for SystemErrorSpec via `CustomResource`
         properties:
           spec:
-            description: Spec for the `SystemError` custom resource representing an active cluster error.
+            description: Spec for the `SystemError` custom resource representing an active or tracked cluster error.
             properties:
               component:
                 description: High-level Kubernetes subsystem where an error originated.
@@ -48,6 +51,10 @@ spec:
                 - Storage
                 - Logs
                 type: string
+              confidence:
+                format: int32
+                nullable: true
+                type: integer
               events:
                 default: []
                 items:
@@ -72,21 +79,93 @@ spec:
                   - reason
                   type: object
                 type: array
+              evidenceRefs:
+                default: []
+                items:
+                  description: Reference to supporting diagnostic evidence (Event, Log, Metric, Condition).
+                  properties:
+                    kind:
+                      type: string
+                    summary:
+                      type: string
+                    timestamp:
+                      nullable: true
+                      type: string
+                  required:
+                  - kind
+                  - summary
+                  type: object
+                type: array
+              fingerprint:
+                nullable: true
+                type: string
+              firstSeen:
+                nullable: true
+                type: string
+              impact:
+                nullable: true
+                type: string
+              lastSeen:
+                nullable: true
+                type: string
               logSnippet:
                 nullable: true
                 type: string
               namespace:
                 nullable: true
                 type: string
+              occurrences:
+                format: int64
+                nullable: true
+                type: integer
+              recommendedActions:
+                default: []
+                items:
+                  type: string
+                type: array
+              relatedResources:
+                default: []
+                items:
+                  description: Reference to a Kubernetes resource related to a finding or incident.
+                  properties:
+                    kind:
+                      type: string
+                    name:
+                      type: string
+                    namespace:
+                      nullable: true
+                      type: string
+                    role:
+                      nullable: true
+                      type: string
+                  required:
+                  - kind
+                  - name
+                  type: object
+                type: array
+              resolvedAt:
+                nullable: true
+                type: string
               resourceKind:
                 type: string
               resourceName:
                 type: string
+              runbookUrl:
+                nullable: true
+                type: string
               severity:
-                description: Severity level of an extracted `SystemError`.
+                description: Severity level of an extracted `SystemError` or `Incident`.
                 enum:
                 - Critical
                 - Warning
+                type: string
+              status:
+                description: Lifecycle state of a finding (`SystemError`).
+                enum:
+                - Active
+                - Resolved
+                - Suppressed
+                nullable: true
                 type: string
               suggestedCommands:
                 default: []
