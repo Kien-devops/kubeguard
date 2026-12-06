@@ -23,9 +23,11 @@ Generated: 2026-12-06
 
 - `kubectl auth can-i get secrets --as=system:serviceaccount:kubeguard-system:kubeguard` -> `no`
 - `kubectl auth can-i list secrets --as=system:serviceaccount:kubeguard-system:kubeguard` -> `no`
-- Runtime Pod (`kubeguard-7cbc7dcc48-4j55j`, image `ghcr.io/kien-devops/kubeguard:sha-b03806f`):
+- `kubectl auth can-i list endpointslices.discovery.k8s.io --as=system:serviceaccount:kubeguard-system:kubeguard` -> `yes`
+- Runtime Pod (`kubeguard-6954dfb767-wwhgt`, image `ghcr.io/kien-devops/kubeguard:sha-743d488`):
   - `runAsNonRoot: true`, `runAsUser: 65532`, `runAsGroup: 65532`, `seccompProfile.type: RuntimeDefault`
   - `allowPrivilegeEscalation: false`, `readOnlyRootFilesystem: true`, `capabilities.drop: ["ALL"]`
+- HTTP Security Headers verified live: `x-content-type-options: nosniff`, `x-frame-options: DENY`, `referrer-policy: same-origin`.
 - `/api/policies`: `remediation.enabled: false`, `requireApproval: true`.
 
 ## 5. Image Vulnerability Scan
