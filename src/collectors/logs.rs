@@ -95,6 +95,8 @@ async fn fetch_single_container_log(
         target.container_name.clone()
     };
 
+    let mut prev_tail_fallback: Option<String> = None;
+
     if target.has_restarts && log_config.fetch_previous_logs {
         let prev_params = LogParams {
             container: Some(target.container_name.clone()),
@@ -103,25 +105,32 @@ async fn fetch_single_container_log(
             ..Default::default()
         };
         metrics.log_scans_total.fetch_add(1, Ordering::Relaxed);
-        if let Ok(prev_logs) =
-            retry_k8s("pod_logs_previous", DEFAULT_K8S_REQUEST_TIMEOUT, 1, || {
-                pods_api.logs(pod_name, &prev_params)
-            })
-            .await
+        metrics
+            .k8s_api_requests_total
+            .fetch_add(1, Ordering::Relaxed);
+        match retry_k8s("pod_logs_previous", DEFAULT_K8S_REQUEST_TIMEOUT, 1, || {
+            pods_api.logs(pod_name, &prev_params)
+        })
+        .await
         {
-            if let Some(snippet) = extract_matching_log_lines(&prev_logs, patterns, 15) {
-                return Some(format!("[{label} --previous]\n{snippet}"));
-            }
-            if include_tail_fallback {
-                let cleaned = strip_ansi(&prev_logs);
-                let tail_prev: Vec<&str> = cleaned.lines().rev().take(12).collect();
-                if !tail_prev.is_empty() {
-                    let ordered: Vec<&str> = tail_prev.into_iter().rev().collect();
-                    return Some(truncate_utf8_bytes(
-                        &format!("[{label} --previous]\n{}", ordered.join("\n")),
-                        MAX_LOG_SNIPPET_BYTES,
-                    ));
+            Ok(prev_logs) => {
+                if let Some(snippet) = extract_matching_log_lines(&prev_logs, patterns, 15) {
+                    return Some(format!("[{label} --previous]\n{snippet}"));
                 }
+                if include_tail_fallback {
+                    let cleaned = strip_ansi(&prev_logs);
+                    let tail_prev: Vec<&str> = cleaned.lines().rev().take(12).collect();
+                    if !tail_prev.is_empty() {
+                        let ordered: Vec<&str> = tail_prev.into_iter().rev().collect();
+                        prev_tail_fallback = Some(truncate_utf8_bytes(
+                            &format!("[{label} --previous]\n{}", ordered.join("\n")),
+                            MAX_LOG_SNIPPET_BYTES,
+                        ));
+                    }
+                }
+            }
+            Err(_) => {
+                metrics.k8s_api_errors_total.fetch_add(1, Ordering::Relaxed);
             }
         }
     }
@@ -133,7 +142,10 @@ async fn fetch_single_container_log(
         ..Default::default()
     };
     metrics.log_scans_total.fetch_add(1, Ordering::Relaxed);
-    if let Ok(curr_logs) = retry_k8s(
+    metrics
+        .k8s_api_requests_total
+        .fetch_add(1, Ordering::Relaxed);
+    match retry_k8s(
         "pod_logs_current",
         DEFAULT_K8S_REQUEST_TIMEOUT,
         DEFAULT_K8S_RETRIES.min(1),
@@ -141,13 +153,21 @@ async fn fetch_single_container_log(
     )
     .await
     {
-        if let Some(snippet) = extract_matching_log_lines(&curr_logs, patterns, 15) {
-            return Some(format!("[{label}]\n{snippet}"));
+        Ok(curr_logs) => {
+            if let Some(snippet) = extract_matching_log_lines(&curr_logs, patterns, 15) {
+                return Some(format!("[{label}]\n{snippet}"));
+            }
+        }
+        Err(_) => {
+            metrics.k8s_api_errors_total.fetch_add(1, Ordering::Relaxed);
         }
     }
 
-    None
+    prev_tail_fallback
 }
+
+type ContainerSnippet = (bool, String, String);
+type GroupedLogSnippets = HashMap<usize, (LogFetchTask, Vec<ContainerSnippet>)>;
 
 /// Fetch logs across all containers (including initContainers) for scheduled pod log tasks.
 pub async fn execute_log_tasks(
@@ -172,7 +192,7 @@ pub async fn execute_log_tasks(
         })
         .collect();
 
-    let results: Vec<(usize, LogFetchTask, Option<String>)> = stream::iter(expanded)
+    let results: Vec<(usize, LogFetchTask, bool, String, Option<String>)> = stream::iter(expanded)
         .map(|(task_idx, target, task)| {
             let client = client.clone();
             let log_config = log_config.clone();
@@ -188,28 +208,36 @@ pub async fn execute_log_tasks(
                     &metrics,
                 )
                 .await;
-                (task_idx, task, snippet)
+                (
+                    task_idx,
+                    task,
+                    target.is_init,
+                    target.container_name,
+                    snippet,
+                )
             }
         })
         .buffer_unordered(concurrency)
         .collect()
         .await;
 
-    let mut grouped: HashMap<usize, (LogFetchTask, Vec<String>)> = HashMap::new();
-    for (task_idx, task, snippet_opt) in results {
+    let mut grouped: GroupedLogSnippets = HashMap::new();
+    for (task_idx, task, is_init, container_name, snippet_opt) in results {
         let entry = grouped
             .entry(task_idx)
             .or_insert_with(|| (task, Vec::new()));
         if let Some(snippet) = snippet_opt {
-            entry.1.push(snippet);
+            entry.1.push((is_init, container_name, snippet));
         }
     }
 
-    for (_, (task, snippets)) in grouped {
+    for (_, (task, mut snippets)) in grouped {
         if snippets.is_empty() {
             continue;
         }
-        let combined = truncate_utf8_bytes(&snippets.join("\n\n"), MAX_LOG_SNIPPET_BYTES);
+        snippets.sort_by(|a, b| (!a.0).cmp(&!b.0).then_with(|| a.1.cmp(&b.1)));
+        let ordered_texts: Vec<String> = snippets.into_iter().map(|(_, _, s)| s).collect();
+        let combined = truncate_utf8_bytes(&ordered_texts.join("\n\n"), MAX_LOG_SNIPPET_BYTES);
         if let Some(idx) = task.error_index {
             if let Some(err) = errors.get_mut(idx) {
                 err.log_snippet = Some(combined);

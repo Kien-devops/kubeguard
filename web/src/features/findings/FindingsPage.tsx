@@ -56,6 +56,7 @@ export function FindingsPage({ errors, loading, error, onRetry }: FindingsPagePr
     if (values.namespace !== 'all') p.set('namespace', values.namespace)
     if (values.severity !== 'all') p.set('severity', values.severity)
     if (values.component !== 'all') p.set('component', values.component)
+    if (values.q.trim()) p.set('search', values.q.trim())
     return `/api/errors/export?${p.toString()}`
   }
 

@@ -228,6 +228,24 @@ pub fn inspect_pod_issue(
                 restarts > 0,
             ));
         }
+        let past_grace_period = pod
+            .metadata
+            .creation_timestamp
+            .as_ref()
+            .map(|ts| (Utc::now() - ts.0).num_seconds() >= 45)
+            .unwrap_or(false);
+        if past_grace_period {
+            let first_unready = container_statuses
+                .iter()
+                .find(|c| !c.ready)
+                .map(|c| c.name.clone());
+            return Some((
+                ErrorSeverity::Warning,
+                format!("Containers not ready ({ready_containers}/{total_containers})"),
+                first_unready,
+                restarts > 0,
+            ));
+        }
     }
 
     None
@@ -303,7 +321,34 @@ fn extract_pod_refs(pod: &Pod) -> (Vec<String>, Vec<String>, Vec<String>) {
     (pvcs, config_maps, secrets)
 }
 
-fn build_all_container_log_targets(pod: &Pod) -> Vec<ContainerLogTarget> {
+fn should_skip_waiting_log_fetch(cs: &ContainerStatus) -> bool {
+    if cs.restart_count > 0
+        || cs
+            .last_state
+            .as_ref()
+            .and_then(|s| s.terminated.as_ref())
+            .is_some()
+    {
+        return false;
+    }
+    matches!(
+        cs.state
+            .as_ref()
+            .and_then(|s| s.waiting.as_ref())
+            .and_then(|w| w.reason.as_deref()),
+        Some(
+            "ImagePullBackOff"
+                | "ErrImagePull"
+                | "InvalidImageName"
+                | "CreateContainerConfigError"
+                | "CreateContainerError"
+                | "ContainerCreating"
+                | "PodInitializing"
+        )
+    )
+}
+
+fn build_all_container_log_targets(pod: &Pod, has_issue: bool) -> Vec<ContainerLogTarget> {
     let status = pod.status.as_ref();
     let init_statuses = status
         .and_then(|s| s.init_container_statuses.as_deref())
@@ -315,6 +360,25 @@ fn build_all_container_log_targets(pod: &Pod) -> Vec<ContainerLogTarget> {
     let mut targets = Vec::new();
 
     for cs in init_statuses {
+        if should_skip_waiting_log_fetch(cs) {
+            continue;
+        }
+        let succeeded_cleanly = !has_issue
+            && cs.restart_count == 0
+            && cs
+                .last_state
+                .as_ref()
+                .and_then(|s| s.terminated.as_ref())
+                .is_none()
+            && cs
+                .state
+                .as_ref()
+                .and_then(|s| s.terminated.as_ref())
+                .map(|t| t.exit_code == 0)
+                .unwrap_or(false);
+        if succeeded_cleanly {
+            continue;
+        }
         targets.push(ContainerLogTarget {
             container_name: cs.name.clone(),
             is_init: true,
@@ -322,6 +386,9 @@ fn build_all_container_log_targets(pod: &Pod) -> Vec<ContainerLogTarget> {
         });
     }
     for cs in container_statuses {
+        if should_skip_waiting_log_fetch(cs) {
+            continue;
+        }
         targets.push(ContainerLogTarget {
             container_name: cs.name.clone(),
             is_init: false,
@@ -329,7 +396,14 @@ fn build_all_container_log_targets(pod: &Pod) -> Vec<ContainerLogTarget> {
         });
     }
 
-    if targets.is_empty() {
+    if init_statuses.is_empty()
+        && container_statuses.is_empty()
+        && pod
+            .spec
+            .as_ref()
+            .and_then(|s| s.node_name.as_ref())
+            .is_some()
+    {
         if let Some(spec) = pod.spec.as_ref() {
             for c in spec.init_containers.iter().flatten() {
                 targets.push(ContainerLogTarget {
@@ -379,7 +453,12 @@ pub fn collect_pods(
             .and_then(|s| s.container_statuses.as_deref())
             .unwrap_or(&[]);
 
-        let total_containers = container_statuses.len();
+        let spec_containers = pod.spec.as_ref().map(|s| s.containers.len()).unwrap_or(0);
+        let total_containers = if spec_containers > 0 {
+            spec_containers
+        } else {
+            container_statuses.len()
+        };
         let ready_containers = container_statuses.iter().filter(|c| c.ready).count();
         let restarts: i32 = container_statuses.iter().map(|c| c.restart_count).sum();
         let container_names: Vec<String> = pod
@@ -394,11 +473,11 @@ pub fn collect_pods(
             .map(|v| v.iter().map(|c| c.name.clone()).collect())
             .unwrap_or_default();
 
-        let owner = pod
-            .metadata
-            .owner_references
-            .as_ref()
-            .and_then(|refs| refs.first());
+        let owner = pod.metadata.owner_references.as_ref().and_then(|refs| {
+            refs.iter()
+                .find(|r| r.controller == Some(true))
+                .or_else(|| refs.first())
+        });
         let owner_kind = owner.map(|r| r.kind.clone());
         let owner_name = owner.map(|r| r.name.clone());
         let (pvc_refs, config_map_refs, secret_refs) = extract_pod_refs(pod);
@@ -406,7 +485,9 @@ pub fn collect_pods(
         let pod_events = lookup_events(event_index, "Pod", Some(&ns), &name);
         let issue = inspect_pod_issue(pod, &pod_events);
 
-        let healthy = issue.is_none() && (phase == "Running" || phase == "Succeeded");
+        let all_ready = total_containers == 0 || ready_containers == total_containers;
+        let healthy =
+            issue.is_none() && (phase == "Succeeded" || (phase == "Running" && all_ready));
         if healthy {
             pods_health.healthy += 1;
         } else {
@@ -414,7 +495,7 @@ pub fn collect_pods(
         }
 
         let issue_text = issue.as_ref().map(|(_, s, _, _)| s.clone());
-        let targets = build_all_container_log_targets(pod);
+        let targets = build_all_container_log_targets(pod, issue.is_some());
 
         if let Some((sev, symptom, _, has_restarts)) = issue {
             let component = if control_plane {

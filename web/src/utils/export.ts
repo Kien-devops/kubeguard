@@ -1,5 +1,7 @@
 import type { ErrorRecord } from '../types'
 
+const escapeMdCell = (s: string) => s.replace(/\|/g, '\\|').replace(/[\r\n]+/g, ' ')
+
 export function errorsToMarkdown(errors: ErrorRecord[]): string {
   const lines: string[] = [
     '# KubeGuard System Error Report',
@@ -19,7 +21,7 @@ export function errorsToMarkdown(errors: ErrorRecord[]): string {
   for (const err of errors) {
     const ns = err.namespace ?? 'cluster'
     lines.push(
-      `| ${err.severity} | ${err.component} | ${err.resourceKind}/${err.resourceName} | ${ns} | ${err.occurrences ?? 1} | ${err.symptom.replace(/\|/g, '\\|')} |`,
+      `| ${err.severity} | ${err.component} | ${escapeMdCell(err.resourceKind)}/${escapeMdCell(err.resourceName)} | ${escapeMdCell(ns)} | ${err.occurrences ?? 1} | ${escapeMdCell(err.symptom)} |`,
     )
   }
 
@@ -30,6 +32,7 @@ export function errorsToMarkdown(errors: ErrorRecord[]): string {
     lines.push(`- **Component:** ${err.component}`)
     lines.push(`- **Timestamp:** \`${err.timestamp}\``)
     if (err.fingerprint) lines.push(`- **Fingerprint:** \`${err.fingerprint}\``)
+    if (err.firstSeen) lines.push(`- **First Seen:** \`${err.firstSeen}\``)
     lines.push(`- **Symptom:** ${err.symptom}`)
 
     if (err.events.length > 0) {
@@ -40,7 +43,8 @@ export function errorsToMarkdown(errors: ErrorRecord[]): string {
     }
 
     if (err.logSnippet) {
-      lines.push('', '**Log Snippet:**', '```text', err.logSnippet, '```')
+      const fence = err.logSnippet.includes('```') ? '````' : '```'
+      lines.push('', '**Log Snippet:**', `${fence}text`, err.logSnippet, fence)
     }
 
     if (err.suggestedCommands.length > 0) {

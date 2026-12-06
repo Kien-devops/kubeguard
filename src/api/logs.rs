@@ -1,3 +1,5 @@
+use std::sync::atomic::Ordering;
+
 use axum::{
     extract::{Path, Query, State},
     http::StatusCode,
@@ -11,6 +13,7 @@ use serde::{Deserialize, Serialize};
 use crate::{
     api::AppState,
     collectors::logs::strip_ansi,
+    error::KubeGuardError,
     k8s::{retry_k8s, DEFAULT_K8S_REQUEST_TIMEOUT, DEFAULT_K8S_RETRIES},
     validation::{is_valid_selector_value, truncate_utf8_bytes, MAX_API_LOG_BYTES},
 };
@@ -47,7 +50,12 @@ pub async fn api_pod_logs(
         )
             .into_response();
     }
-    if let Some(c) = query.container.as_deref() {
+    let container_name = query
+        .container
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    if let Some(c) = container_name {
         if !is_valid_selector_value(c) {
             return (
                 StatusCode::BAD_REQUEST,
@@ -72,13 +80,17 @@ pub async fn api_pod_logs(
     let tail_lines = query.tail.unwrap_or(100).clamp(1, 2000);
     let pods: Api<Pod> = Api::namespaced(client, &namespace);
     let params = LogParams {
-        container: query.container.clone(),
+        container: container_name.map(ToString::to_string),
         previous,
         tail_lines: Some(tail_lines),
         limit_bytes: Some(MAX_API_LOG_BYTES as i64),
         ..Default::default()
     };
 
+    state
+        .metrics
+        .k8s_api_requests_total
+        .fetch_add(1, Ordering::Relaxed);
     match retry_k8s(
         "api_pod_logs",
         DEFAULT_K8S_REQUEST_TIMEOUT,
@@ -95,7 +107,9 @@ pub async fn api_pod_logs(
             let lim = query.limit.unwrap_or(total_lines.max(1)).clamp(1, 2000);
             let end = off.saturating_add(lim).min(total_lines);
             let sliced = lines[off..end].join("\n");
-            let truncated = sliced.len() > MAX_API_LOG_BYTES;
+            let truncated = raw_logs.len() >= MAX_API_LOG_BYTES
+                || sliced.len() > MAX_API_LOG_BYTES
+                || end < total_lines;
             let bounded = truncate_utf8_bytes(&sliced, MAX_API_LOG_BYTES);
 
             (
@@ -111,10 +125,25 @@ pub async fn api_pod_logs(
             )
                 .into_response()
         }
-        Err(err) => (
-            StatusCode::BAD_GATEWAY,
-            Json(serde_json::json!({ "error": err.to_string() })),
-        )
-            .into_response(),
+        Err(err) => {
+            state
+                .metrics
+                .k8s_api_errors_total
+                .fetch_add(1, Ordering::Relaxed);
+            let status = match &err {
+                KubeGuardError::Kube(kube::Error::Api(resp)) if resp.code == 404 => {
+                    StatusCode::NOT_FOUND
+                }
+                KubeGuardError::Kube(kube::Error::Api(resp)) if resp.code == 400 => {
+                    StatusCode::BAD_REQUEST
+                }
+                _ => StatusCode::BAD_GATEWAY,
+            };
+            (
+                status,
+                Json(serde_json::json!({ "error": err.to_string() })),
+            )
+                .into_response()
+        }
     }
 }

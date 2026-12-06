@@ -86,23 +86,32 @@ export function PoliciesPage() {
                   <div className="font-mono text-zinc-500">
                     Target: {rem.targetKind}/{rem.targetName} ({rem.targetNamespace ?? 'cluster'}) — {rem.reason}
                   </div>
+                  {rem.message && (
+                    <div className="font-mono text-zinc-600 dark:text-zinc-400">
+                      {rem.message}
+                    </div>
+                  )}
                 </div>
-                <div className="flex items-center gap-2">
-                  <button
-                    type="button"
-                    onClick={() => handleDecision(rem.id, true)}
-                    className="px-2.5 py-1 rounded border border-emerald-500/40 text-emerald-700 dark:text-emerald-300 font-mono hover:bg-emerald-500/10"
-                  >
-                    Approve
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => handleDecision(rem.id, false)}
-                    className="px-2.5 py-1 rounded border border-red-500/40 text-red-700 dark:text-red-300 font-mono hover:bg-red-500/10"
-                  >
-                    Reject
-                  </button>
-                </div>
+                {rem.approvalStatus === 'Pending' ? (
+                  <div className="flex items-center gap-2">
+                    <button
+                      type="button"
+                      onClick={() => handleDecision(rem.id, true)}
+                      className="px-2.5 py-1 rounded border border-emerald-500/40 text-emerald-700 dark:text-emerald-300 font-mono hover:bg-emerald-500/10"
+                    >
+                      Approve
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => handleDecision(rem.id, false)}
+                      className="px-2.5 py-1 rounded border border-red-500/40 text-red-700 dark:text-red-300 font-mono hover:bg-red-500/10"
+                    >
+                      Reject
+                    </button>
+                  </div>
+                ) : (
+                  <StatusBadge variant="neutral" label={rem.approvalStatus} />
+                )}
               </div>
             ))}
           </div>

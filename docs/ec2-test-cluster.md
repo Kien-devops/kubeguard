@@ -37,8 +37,8 @@ aws ec2 authorize-security-group-ingress \
   --region "$REGION" \
   --group-id "$SG_ID" \
   --ip-permissions '[
-    {"IpProtocol":"tcp","FromPort":30080,"ToPort":30080,"IpRanges":[{"CidrIp":"0.0.0.0/0","Description":"KubeGuard UI"}]},
-    {"IpProtocol":"tcp","FromPort":22,"ToPort":22,"IpRanges":[{"CidrIp":"0.0.0.0/0","Description":"SSH"}]}
+    {"IpProtocol":"tcp","FromPort":30080,"ToPort":30080,"IpRanges":[{"CidrIp":"<YOUR_PUBLIC_IP>/32","Description":"KubeGuard UI"}]},
+    {"IpProtocol":"tcp","FromPort":22,"ToPort":22,"IpRanges":[{"CidrIp":"<YOUR_PUBLIC_IP>/32","Description":"SSH"}]}
   ]'
 ```
 
@@ -48,7 +48,7 @@ aws ec2 authorize-security-group-ingress \
 
 ## 3. Tạo file `user-data.sh` cài `k3s` & deploy KubeGuard
 
-Lưu ý: Khi apply `deploy/install.yaml` lần đầu trên cluster trống, cần chờ 2 CRD (`systemmonitors.kubeguard.io`, `systemerrors.kubeguard.io`) ở trạng thái `Established` rồi apply lại để `SystemMonitor` CR không bị lỗi race condition discovery.
+Lưu ý: Khi apply `deploy/install.yaml` lần đầu trên cluster trống, cần chờ 4 CRD (`systemmonitors.kubeguard.io`, `systemerrors.kubeguard.io`, `incidents.kubeguard.io`, `remediationruns.kubeguard.io`) ở trạng thái `Established` rồi apply lại để `SystemMonitor` CR không bị lỗi race condition discovery.
 
 ```bash
 cat <<'EOF' > /tmp/kubeguard-userdata.sh
@@ -74,8 +74,7 @@ done
 
 # Cài CRDs + RBAC + Deployment, chờ CRD sẵn sàng rồi apply lại SystemMonitor CR
 kubectl apply -f https://raw.githubusercontent.com/Kien-devops/kubeguard/main/deploy/install.yaml || true
-kubectl wait --for=condition=Established crd/systemmonitors.kubeguard.io --timeout=60s
-kubectl wait --for=condition=Established crd/systemerrors.kubeguard.io --timeout=60s
+kubectl wait --for=condition=Established crd/systemmonitors.kubeguard.io crd/systemerrors.kubeguard.io crd/incidents.kubeguard.io crd/remediationruns.kubeguard.io --timeout=60s
 kubectl apply -f https://raw.githubusercontent.com/Kien-devops/kubeguard/main/deploy/install.yaml
 
 # Expose Service qua NodePort 30080 và dùng imagePullPolicy=Always cho tag :latest

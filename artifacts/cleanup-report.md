@@ -1,8 +1,12 @@
-# AWS & Test Resource Cleanup Report (Phase 13)
+# AWS & Test Resource Cleanup Report (E2E)
 
 Generated: 2026-12-06
 
-## Status: No AWS Resources Created
+## Status: CLEANED UP
 
-- No EC2 instances, Security Groups, EBS volumes, or temporary SSH keys were created during this session because AWS credentials were not configured (`aws sts get-caller-identity` returned `NoCredentials`).
-- No AWS resources remain to be terminated or deleted.
+- **AWS Account / Region:** `<AWS_ACCOUNT_ID>` / `ap-southeast-2`
+- **Kubernetes Test Namespace:** `kubeguard-test` deleted via `scripts/test-faults.sh --cleanup`.
+- **EC2 Instance:** `<EC2_INSTANCE_ID>` terminated and confirmed `terminated` via `aws ec2 wait instance-terminated` (20 GB gp3 root EBS volume configured with `DeleteOnTermination: true`).
+- **Security Group:** `<TEMP_SG_ID>` deleted via `aws ec2 delete-security-group` (`Return: true`).
+- **Temporary Files:** Local temporary SSH keys (`ec2_temp_key`, `ec2_temp_key.pub`) and `/tmp/kg_*.txt` removed.
+- **Verification:** `aws ec2 describe-instances` and `aws ec2 describe-security-groups` filtered by `Project=KubeGuard,Purpose=E2E` returned 0 remaining active resources. Pre-existing VPC (`<VPC_ID>`), subnet (`<SUBNET_ID>`), and `kubeguard-test-sg` (`<EXISTING_SG_ID>`) were untouched.

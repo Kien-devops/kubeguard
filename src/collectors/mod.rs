@@ -21,6 +21,7 @@ use k8s_openapi::api::{
     apps::v1::{DaemonSet, Deployment, ReplicaSet, StatefulSet},
     batch::v1::Job,
     core::v1::{Endpoints, Event, Node, PersistentVolumeClaim, Pod, Service},
+    discovery::v1::EndpointSlice,
     networking::v1::Ingress,
 };
 use kube::{api::ListParams, Api, Client};
@@ -123,12 +124,12 @@ pub async fn collect_snapshot_with_status(
         daemonsets_res,
         jobs_res,
         services_res,
-        endpoints_res,
+        endpoint_slices_res,
         ingresses_res,
         pvcs_res,
     ) = tokio::join!(
         fetch_list::<Event>(client, "Event", metrics),
-        fetch_node_metrics(client),
+        fetch_node_metrics(client, metrics),
         fetch_list::<Node>(client, "Node", metrics),
         fetch_list::<Pod>(client, "Pod", metrics),
         fetch_list::<Deployment>(client, "Deployment", metrics),
@@ -137,7 +138,7 @@ pub async fn collect_snapshot_with_status(
         fetch_list::<DaemonSet>(client, "DaemonSet", metrics),
         fetch_list::<Job>(client, "Job", metrics),
         fetch_list::<Service>(client, "Service", metrics),
-        fetch_list::<Endpoints>(client, "Endpoints", metrics),
+        fetch_list::<EndpointSlice>(client, "EndpointSlice", metrics),
         fetch_list::<Ingress>(client, "Ingress", metrics),
         fetch_list::<PersistentVolumeClaim>(client, "PersistentVolumeClaim", metrics),
     );
@@ -183,15 +184,42 @@ pub async fn collect_snapshot_with_status(
         &mut failed_kinds,
         &mut collection_health,
     );
-    let endpoints_ok = endpoints_res.is_ok();
-    let endpoints = unwrap_or_record(
-        "Endpoints",
-        endpoints_res,
-        &mut failed_kinds,
-        &mut collection_health,
-    );
-    if !endpoints_ok {
-        failed_kinds.insert("Service".to_string());
+    let (endpoint_slices, endpoints, endpoints_ok) = match endpoint_slices_res {
+        Ok(slices) => {
+            collection_health.push(KindCollectionStatus {
+                kind: "EndpointSlice".to_string(),
+                ok: true,
+                count: slices.len(),
+                error: None,
+            });
+            (slices, Vec::new(), true)
+        }
+        Err(slice_err) => match fetch_list::<Endpoints>(client, "Endpoints", metrics).await {
+            Ok(eps) => {
+                collection_health.push(KindCollectionStatus {
+                    kind: "Endpoints".to_string(),
+                    ok: true,
+                    count: eps.len(),
+                    error: None,
+                });
+                (Vec::new(), eps, true)
+            }
+            Err(_) => {
+                warn!(kind = "EndpointSlice", error = %slice_err, "Failed to list EndpointSlice/Endpoints; preserving existing Service CRs");
+                failed_kinds.insert("EndpointSlice".to_string());
+                failed_kinds.insert("Service".to_string());
+                collection_health.push(KindCollectionStatus {
+                    kind: "EndpointSlice".to_string(),
+                    ok: false,
+                    count: 0,
+                    error: Some(slice_err),
+                });
+                (Vec::new(), Vec::new(), false)
+            }
+        },
+    };
+    if failed_kinds.contains("Service") {
+        failed_kinds.insert("Ingress".to_string());
     }
     let ingresses = unwrap_or_record(
         "Ingress",
@@ -248,6 +276,7 @@ pub async fn collect_snapshot_with_status(
     let (service_summaries, services_health, ingress_summaries) = collect_network(
         NetworkInputs {
             services: &services,
+            endpoint_slices: &endpoint_slices,
             endpoints: &endpoints,
             endpoints_ok,
             ingresses: &ingresses,

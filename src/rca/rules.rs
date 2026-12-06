@@ -1,5 +1,7 @@
+use std::collections::HashMap;
+
 use crate::{
-    crd::RootCauseCandidate,
+    crd::{ErrorComponent, RootCauseCandidate},
     models::{ErrorRecord, MonitorSnapshot},
 };
 
@@ -8,6 +10,12 @@ pub struct RcaEvaluation {
     pub alternative_hypotheses: Vec<String>,
     pub recommended_actions: Vec<String>,
     pub suggested_checks: Vec<String>,
+}
+
+fn push_unique(target: &mut Vec<String>, value: String) {
+    if !target.contains(&value) {
+        target.push(value);
+    }
 }
 
 /// Evaluate deterministic causal rules against a group of related findings and cluster snapshot.
@@ -19,9 +27,7 @@ pub fn evaluate_causal_rules(group: &[&ErrorRecord], snapshot: &MonitorSnapshot)
 
     for f in group {
         for cmd in &f.suggested_commands {
-            if !checks.contains(cmd) {
-                checks.push(cmd.clone());
-            }
+            push_unique(&mut checks, cmd.clone());
         }
     }
 
@@ -49,7 +55,10 @@ pub fn evaluate_causal_rules(group: &[&ErrorRecord], snapshot: &MonitorSnapshot)
                 if !unbound_pvcs.is_empty() {
                     candidates.push(RootCauseCandidate {
                         rule_id: "pod-pending-pvc".to_string(),
-                        summary: format!("Pod Pending because PVC(s) [{}] are not Bound", unbound_pvcs.join(", ")),
+                        summary: format!(
+                            "Pod Pending because PVC(s) [{}] are not Bound",
+                            unbound_pvcs.join(", ")
+                        ),
                         explanation: "The Pod cannot be scheduled or start until its PersistentVolumeClaim binds to a PersistentVolume.".to_string(),
                         confidence: 95,
                         evidence: vec![
@@ -57,10 +66,12 @@ pub fn evaluate_causal_rules(group: &[&ErrorRecord], snapshot: &MonitorSnapshot)
                             format!("Unbound PVC(s): {}", unbound_pvcs.join(", ")),
                         ],
                     });
-                    actions.push(
+                    push_unique(
+                        &mut actions,
                         "Verify StorageClass availability and dynamic provisioner logs".to_string(),
                     );
-                    alternatives.push(
+                    push_unique(
+                        &mut alternatives,
                         "Insufficient node CPU/memory or node selector/taint mismatch".to_string(),
                     );
                 }
@@ -68,80 +79,152 @@ pub fn evaluate_causal_rules(group: &[&ErrorRecord], snapshot: &MonitorSnapshot)
         }
     }
 
-    // Rule 2: Node pressure or NotReady causing Pod Evicted/Failed/Pending
-    let unhealthy_nodes: Vec<_> = snapshot
-        .nodes
-        .iter()
-        .filter(|n| !n.ready || !n.conditions.is_empty())
-        .collect();
-    if !unhealthy_nodes.is_empty() {
-        for f in group {
-            if f.resource_kind == "Pod"
-                && (f.symptom.contains("Evicted") || f.symptom.contains("NotReady"))
-            {
-                let node_names: Vec<String> =
-                    unhealthy_nodes.iter().map(|n| n.name.clone()).collect();
-                candidates.push(RootCauseCandidate {
-                    rule_id: "node-pressure-eviction".to_string(),
-                    summary: format!("Node pressure/NotReady on [{}] triggered Pod disruption", node_names.join(", ")),
-                    explanation: "Kubelet evicts or stops scheduling pods when nodes experience MemoryPressure, DiskPressure, PIDPressure, or NotReady.".to_string(),
-                    confidence: 92,
-                    evidence: unhealthy_nodes
-                        .iter()
-                        .map(|n| format!("Node {} conditions: {:?}", n.name, n.conditions))
-                        .collect(),
-                });
-                actions.push(
-                    "Free disk/memory on affected nodes or cordon/drain degraded nodes".to_string(),
-                );
+    // Rule 2: Node pressure or NotReady on the Pod's scheduled Node
+    for f in group {
+        if f.resource_kind == "Pod"
+            && (f.symptom.contains("Evicted")
+                || f.symptom.contains("NotReady")
+                || f.symptom.contains("Pod Failed"))
+        {
+            let ns = f.namespace.as_deref().unwrap_or("default");
+            let scheduled_node = snapshot
+                .pods
+                .iter()
+                .find(|p| p.namespace == ns && p.name == f.resource_name)
+                .and_then(|p| p.node_name.as_deref());
+
+            if let Some(node_name) = scheduled_node {
+                if let Some(node) = snapshot
+                    .nodes
+                    .iter()
+                    .find(|n| n.name == node_name && (!n.ready || !n.conditions.is_empty()))
+                {
+                    candidates.push(RootCauseCandidate {
+                        rule_id: "node-pressure-eviction".to_string(),
+                        summary: format!(
+                            "Node pressure/NotReady on [{}] triggered Pod disruption",
+                            node.name
+                        ),
+                        explanation: "Kubelet evicts or stops scheduling pods when nodes experience MemoryPressure, DiskPressure, PIDPressure, or NotReady.".to_string(),
+                        confidence: 92,
+                        evidence: vec![
+                            format!("Pod {ns}/{} scheduled on {}", f.resource_name, node.name),
+                            format!(
+                                "Node {} ready={}, conditions={:?}",
+                                node.name, node.ready, node.conditions
+                            ),
+                        ],
+                    });
+                    push_unique(
+                        &mut actions,
+                        "Free disk/memory on affected nodes or cordon/drain degraded nodes"
+                            .to_string(),
+                    );
+                }
             }
         }
     }
 
-    // Rule 3: CrashLoopBackOff / OOMKilled / Config error / Log error
+    // Rule 3: CrashLoopBackOff / OOMKilled / Config error / Probe / Failed / Log error
     for f in group {
         if f.resource_kind == "Pod"
             && (f.symptom.contains("CrashLoopBackOff")
                 || f.symptom.contains("OOMKilled")
                 || f.symptom.contains("CreateContainerConfigError")
+                || f.symptom.contains("CreateContainerError")
                 || f.symptom.contains("ImagePullBackOff")
                 || f.symptom.contains("ErrImagePull")
-                || f.symptom.contains("exit code"))
+                || f.symptom.contains("InvalidImageName")
+                || f.symptom.contains("exit code")
+                || f.symptom.contains("Probe Unhealthy")
+                || f.symptom.contains("Containers not ready")
+                || f.symptom.contains("Pod Failed")
+                || f.symptom.contains("DeadlineExceeded")
+                || f.component == ErrorComponent::Logs)
         {
-            let mut evidence = vec![f.symptom.clone()];
+            let mut evidence = vec![format!("{}: {}", f.resource_name, f.symptom)];
             if let Some(snippet) = &f.log_snippet {
-                if let Some(line) = snippet.lines().find(|l| !l.starts_with('[')) {
+                if let Some(line) = snippet
+                    .lines()
+                    .find(|l| !l.trim().is_empty() && !l.starts_with('['))
+                {
                     evidence.push(format!("Log: {line}"));
                 }
             }
-            let (rule_id, summary, explanation, conf) = if f.symptom.contains("OOMKilled") {
+            let (rule_id, summary, explanation, conf, action, alt) = if f
+                .symptom
+                .contains("OOMKilled")
+            {
                 (
-                    "pod-oomkilled",
-                    "Container exceeded memory limit (OOMKilled / Exit Code 137)".to_string(),
-                    "The Linux kernel OOM killer terminated the container because its memory usage exceeded the configured cgroup limit.".to_string(),
-                    96,
-                )
-            } else if f.symptom.contains("ImagePullBackOff") || f.symptom.contains("ErrImagePull") {
+                        "pod-oomkilled",
+                        "Container exceeded memory limit (OOMKilled / Exit Code 137)".to_string(),
+                        "The Linux kernel OOM killer terminated the container because its memory usage exceeded the configured cgroup limit.".to_string(),
+                        96,
+                        "Increase container memory limits or inspect memory allocation profile",
+                        "Downstream workload spike or memory leak inside application",
+                    )
+            } else if f.symptom.contains("ImagePullBackOff")
+                || f.symptom.contains("ErrImagePull")
+                || f.symptom.contains("InvalidImageName")
+            {
                 (
-                    "pod-image-pull",
-                    "Container image pull failed (ImagePullBackOff / ErrImagePull)".to_string(),
-                    "Kubelet could not pull the container image due to an invalid tag, registry outage, or missing imagePullSecrets.".to_string(),
-                    95,
-                )
-            } else if f.symptom.contains("CreateContainerConfigError") {
+                        "pod-image-pull",
+                        "Container image pull failed (ImagePullBackOff / ErrImagePull)".to_string(),
+                        "Kubelet could not pull the container image due to an invalid tag, registry outage, or missing imagePullSecrets.".to_string(),
+                        95,
+                        "Verify container image repository, tag, and imagePullSecrets",
+                        "Registry rate limit or temporary network outage from node",
+                    )
+            } else if f.symptom.contains("CreateContainerConfigError")
+                || f.symptom.contains("CreateContainerError")
+            {
                 (
-                    "pod-config-error",
-                    "Container startup blocked by missing ConfigMap or Secret reference".to_string(),
-                    "Kubernetes could not resolve an envFrom, env valueFrom, or volume reference required to start the container.".to_string(),
-                    95,
-                )
+                        "pod-config-error",
+                        "Container startup blocked by missing ConfigMap or Secret reference"
+                            .to_string(),
+                        "Kubernetes could not resolve an envFrom, env valueFrom, or volume reference required to start the container.".to_string(),
+                        95,
+                        "Ensure referenced ConfigMaps and Secrets exist in the pod namespace",
+                        "Invalid container command, securityContext, or mount subPath",
+                    )
+            } else if f.symptom.contains("Probe Unhealthy")
+                || f.symptom.contains("Containers not ready")
+            {
+                (
+                        "pod-probe-unhealthy",
+                        "Container readiness or liveness probe failing".to_string(),
+                        "The container is running but failing health probes or failing to reach Ready state past the startup grace period.".to_string(),
+                        89,
+                        "Inspect probe endpoint, port, initialDelaySeconds, and container logs",
+                        "Slow dependency initialization delaying readiness",
+                    )
+            } else if f.symptom.contains("Pod Failed") || f.symptom.contains("DeadlineExceeded") {
+                (
+                        "pod-failed",
+                        "Pod terminated in Failed state".to_string(),
+                        "The Pod exited with failure or exceeded activeDeadlineSeconds before completing.".to_string(),
+                        90,
+                        "Inspect pod events, termination reason, and container logs",
+                        "Cluster resource pressure or deadline constraint",
+                    )
+            } else if f.component == ErrorComponent::Logs {
+                (
+                        "pod-log-error",
+                        "Application error pattern detected in container logs".to_string(),
+                        "Container logs matched configured error signatures (e.g. panic, Fatal, ECONNREFUSED, HTTP 5xx, timeout).".to_string(),
+                        84,
+                        "Inspect matching container logs and downstream service connectivity",
+                        "Transient upstream dependency error logged during normal retry",
+                    )
             } else {
                 (
-                    "pod-crashloop-app-error",
-                    "Container crashing repeatedly at startup or runtime".to_string(),
-                    "The container process exited with a non-zero exit code; check previous container logs for panics, connection failures, or misconfiguration.".to_string(),
-                    88,
-                )
+                        "pod-crashloop-app-error",
+                        "Container crashing repeatedly at startup or runtime".to_string(),
+                        "The container process exited with a non-zero exit code; check previous container logs for panics, connection failures, or misconfiguration.".to_string(),
+                        90,
+                        "Inspect container previous logs and pod spec resource limits/env references",
+                        "Downstream dependency outage (DB/API) causing startup failure",
+                    )
             };
 
             candidates.push(RootCauseCandidate {
@@ -151,12 +234,8 @@ pub fn evaluate_causal_rules(group: &[&ErrorRecord], snapshot: &MonitorSnapshot)
                 confidence: conf,
                 evidence,
             });
-            actions.push(
-                "Inspect container previous logs and pod spec resource limits/env references"
-                    .to_string(),
-            );
-            alternatives
-                .push("Downstream dependency outage (DB/API) causing startup failure".to_string());
+            push_unique(&mut actions, action.to_string());
+            push_unique(&mut alternatives, alt.to_string());
         }
     }
 
@@ -173,7 +252,7 @@ pub fn evaluate_causal_rules(group: &[&ErrorRecord], snapshot: &MonitorSnapshot)
                 .collect();
             let (conf, summary, explanation) = if !pod_failures.is_empty() {
                 (
-                    93,
+                    85,
                     format!(
                         "{} {} is unavailable due to underlying Pod failure(s)",
                         f.resource_kind, f.resource_name
@@ -183,7 +262,10 @@ pub fn evaluate_causal_rules(group: &[&ErrorRecord], snapshot: &MonitorSnapshot)
             } else {
                 (
                     80,
-                    format!("{} {} has insufficient ready replicas", f.resource_kind, f.resource_name),
+                    format!(
+                        "{} {} has insufficient ready replicas",
+                        f.resource_kind, f.resource_name
+                    ),
                     "Desired replica count is not met; inspect ReplicaSet events and Pod scheduling status.".to_string(),
                 )
             };
@@ -196,15 +278,39 @@ pub fn evaluate_causal_rules(group: &[&ErrorRecord], snapshot: &MonitorSnapshot)
                 confidence: conf,
                 evidence,
             });
-            actions.push("Inspect ReplicaSet/Pod events and recent rollout revision".to_string());
+            push_unique(
+                &mut actions,
+                "Inspect ReplicaSet/Pod events and recent rollout revision".to_string(),
+            );
         }
     }
 
     // Rule 5: Service unhealthy (0 Ready Endpoints)
     for f in group {
         if f.resource_kind == "Service" {
-            let has_pod_failure = group.iter().any(|p| p.resource_kind == "Pod");
-            let (summary, conf) = if has_pod_failure {
+            let ns = f.namespace.as_deref().unwrap_or("default");
+            let svc_summary = snapshot
+                .services
+                .iter()
+                .find(|s| s.namespace == ns && s.name == f.resource_name);
+            let unhealthy_pods: Vec<String> = snapshot
+                .pods
+                .iter()
+                .filter(|p| {
+                    p.namespace == ns
+                        && p.issue.is_some()
+                        && (svc_summary
+                            .map(|s| s.target_pods.contains(&p.name))
+                            .unwrap_or(false)
+                            || p.name.starts_with(&format!("{}-", f.resource_name))
+                            || p.owner_name.as_deref() == Some(f.resource_name.as_str()))
+                })
+                .map(|p| format!("{}: {}", p.name, p.issue.as_deref().unwrap_or("unhealthy")))
+                .collect();
+
+            let mut evidence = vec![f.symptom.clone()];
+            let (summary, conf) = if !unhealthy_pods.is_empty() {
+                evidence.extend(unhealthy_pods);
                 (
                     format!(
                         "Service {} has 0 Ready Endpoints because backend Pods are unhealthy",
@@ -214,7 +320,10 @@ pub fn evaluate_causal_rules(group: &[&ErrorRecord], snapshot: &MonitorSnapshot)
                 )
             } else {
                 (
-                    format!("Service {} has 0 Ready Endpoints (likely selector mismatch or no matching Pods)", f.resource_name),
+                    format!(
+                        "Service {} has 0 Ready Endpoints (likely selector mismatch or no matching Pods)",
+                        f.resource_name
+                    ),
                     88,
                 )
             };
@@ -223,12 +332,16 @@ pub fn evaluate_causal_rules(group: &[&ErrorRecord], snapshot: &MonitorSnapshot)
                 summary,
                 explanation: "Services only route to Pods whose labels match spec.selector AND pass readiness probes.".to_string(),
                 confidence: conf,
-                evidence: vec![f.symptom.clone()],
+                evidence,
             });
-            actions.push(
+            push_unique(
+                &mut actions,
                 "Compare Service spec.selector labels with target Pod metadata.labels".to_string(),
             );
-            alternatives.push("Target Pods exist but are failing readinessProbe".to_string());
+            push_unique(
+                &mut alternatives,
+                "Target Pods exist but are failing readinessProbe".to_string(),
+            );
         }
     }
 
@@ -242,7 +355,8 @@ pub fn evaluate_causal_rules(group: &[&ErrorRecord], snapshot: &MonitorSnapshot)
                 confidence: 92,
                 evidence: vec![f.symptom.clone()],
             });
-            actions.push(
+            push_unique(
+                &mut actions,
                 "Update Ingress backend service name/port or create the missing Service"
                     .to_string(),
             );
@@ -261,7 +375,10 @@ pub fn evaluate_causal_rules(group: &[&ErrorRecord], snapshot: &MonitorSnapshot)
                 confidence: 91,
                 evidence: vec![f.symptom.clone()],
             });
-            actions.push("Check kubectl get storageclass and PVC events".to_string());
+            push_unique(
+                &mut actions,
+                "Check kubectl get storageclass and PVC events".to_string(),
+            );
         }
     }
 
@@ -275,7 +392,39 @@ pub fn evaluate_causal_rules(group: &[&ErrorRecord], snapshot: &MonitorSnapshot)
                 confidence: 90,
                 evidence: vec![f.symptom.clone()],
             });
-            actions.push("Inspect logs of failed Job pods".to_string());
+            push_unique(&mut actions, "Inspect logs of failed Job pods".to_string());
+        }
+    }
+
+    // Rule 9: Node NotReady or pressure conditions
+    for f in group {
+        if f.resource_kind == "Node" {
+            let (rule_id, summary, explanation, conf, action) = if f.symptom.contains("NotReady") {
+                (
+                    "node-not-ready",
+                    format!("Node {} is NotReady", f.resource_name),
+                    "Kubelet on the node stopped reporting Ready status to the API server."
+                        .to_string(),
+                    95,
+                    "Inspect kubelet service, container runtime, and node network health",
+                )
+            } else {
+                (
+                    "node-pressure",
+                    format!("Node {} experiencing resource pressure", f.resource_name),
+                    "Node reported MemoryPressure, DiskPressure, PIDPressure, or NetworkUnavailable condition.".to_string(),
+                    90,
+                    "Reclaim disk/memory on node or cordon/drain overloaded workloads",
+                )
+            };
+            candidates.push(RootCauseCandidate {
+                rule_id: rule_id.to_string(),
+                summary,
+                explanation,
+                confidence: conf,
+                evidence: vec![f.symptom.clone()],
+            });
+            push_unique(&mut actions, action.to_string());
         }
     }
 
@@ -295,10 +444,30 @@ pub fn evaluate_causal_rules(group: &[&ErrorRecord], snapshot: &MonitorSnapshot)
         }
     }
 
-    candidates.sort_by_key(|a| std::cmp::Reverse(a.confidence));
+    // Deduplicate candidates by rule_id, merging evidence and keeping highest confidence
+    let mut merged: Vec<RootCauseCandidate> = Vec::new();
+    let mut index_by_rule: HashMap<String, usize> = HashMap::new();
+    for cand in candidates {
+        if let Some(&idx) = index_by_rule.get(&cand.rule_id) {
+            let existing = &mut merged[idx];
+            if cand.confidence > existing.confidence {
+                existing.confidence = cand.confidence;
+                existing.summary = cand.summary;
+                existing.explanation = cand.explanation;
+            }
+            for ev in cand.evidence {
+                push_unique(&mut existing.evidence, ev);
+            }
+        } else {
+            index_by_rule.insert(cand.rule_id.clone(), merged.len());
+            merged.push(cand);
+        }
+    }
+
+    merged.sort_by_key(|a| std::cmp::Reverse(a.confidence));
 
     RcaEvaluation {
-        candidates,
+        candidates: merged,
         alternative_hypotheses: alternatives,
         recommended_actions: actions,
         suggested_checks: checks,

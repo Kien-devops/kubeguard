@@ -9,12 +9,13 @@ use std::sync::Arc;
 
 use axum::{
     http::{header, HeaderValue, StatusCode, Uri},
+    middleware,
     response::{IntoResponse, Response},
     routing::{get, post},
     Router,
 };
 use rust_embed::RustEmbed;
-use tokio::sync::{broadcast, mpsc, RwLock};
+use tokio::sync::{broadcast, mpsc, watch, RwLock};
 
 use crate::{
     k8s::ClusterConnectionInfo,
@@ -40,6 +41,14 @@ pub struct AppState {
     pub rescan_tx: Arc<RwLock<Option<mpsc::Sender<()>>>>,
     pub remediation_policy: Arc<RwLock<RemediationPolicy>>,
     pub remediations: Arc<RwLock<Vec<RemediationRecord>>>,
+    pub shutdown_tx: watch::Sender<bool>,
+    pub shutdown_rx: watch::Receiver<bool>,
+}
+
+fn remediation_enabled_from_env() -> bool {
+    std::env::var("KUBEGUARD_REMEDIATION_ENABLED")
+        .map(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "true" | "1" | "yes"))
+        .unwrap_or(false)
 }
 
 impl AppState {
@@ -49,6 +58,11 @@ impl AppState {
         last_k8s_error: Option<String>,
     ) -> Self {
         let (updates_tx, _) = broadcast::channel(32);
+        let (shutdown_tx, shutdown_rx) = watch::channel(false);
+        let policy = RemediationPolicy {
+            enabled: remediation_enabled_from_env(),
+            ..RemediationPolicy::default()
+        };
         Self {
             k8s_client: Arc::new(RwLock::new(k8s_client)),
             cluster_info: Arc::new(RwLock::new(cluster_info)),
@@ -57,8 +71,10 @@ impl AppState {
             updates_tx,
             metrics: MetricsRegistry::new(),
             rescan_tx: Arc::new(RwLock::new(None)),
-            remediation_policy: Arc::new(RwLock::new(RemediationPolicy::default())),
+            remediation_policy: Arc::new(RwLock::new(policy)),
             remediations: Arc::new(RwLock::new(Vec::new())),
+            shutdown_tx,
+            shutdown_rx,
         }
     }
 }
@@ -75,6 +91,20 @@ pub fn paginate_slice<T: Clone>(
     let lim = limit.unwrap_or(default_limit).clamp(1, 1000);
     let end = off.saturating_add(lim).min(total);
     (items[off..end].to_vec(), total)
+}
+
+async fn add_security_headers(mut res: Response) -> Response {
+    let headers = res.headers_mut();
+    headers.insert(
+        header::X_CONTENT_TYPE_OPTIONS,
+        HeaderValue::from_static("nosniff"),
+    );
+    headers.insert(header::X_FRAME_OPTIONS, HeaderValue::from_static("DENY"));
+    headers.insert(
+        header::REFERRER_POLICY,
+        HeaderValue::from_static("same-origin"),
+    );
+    res
 }
 
 /// Build the Axum HTTP router including APIs, Prometheus metrics, SSE stream, and embedded Web UI.
@@ -104,12 +134,13 @@ pub fn build_router(state: AppState) -> Router {
         .route("/api/timeline", get(events::api_timeline))
         .route("/api/pods/:namespace/:name/logs", get(logs::api_pod_logs))
         .fallback(static_handler)
+        .layer(middleware::map_response(add_security_headers))
         .with_state(state)
 }
 
 async fn static_handler(uri: Uri) -> Response {
     let raw_path = uri.path().trim_start_matches('/');
-    if raw_path.starts_with("api/") {
+    if raw_path == "api" || raw_path.starts_with("api/") {
         return (StatusCode::NOT_FOUND, "API route not found").into_response();
     }
 
@@ -136,5 +167,12 @@ fn serve_asset(path: &str, bytes: Vec<u8>) -> Response {
     if let Ok(val) = HeaderValue::from_str(mime.as_ref()) {
         res.headers_mut().insert(header::CONTENT_TYPE, val);
     }
+    let cache = if path.starts_with("assets/") {
+        "public, max-age=31536000, immutable"
+    } else {
+        "no-cache"
+    };
+    res.headers_mut()
+        .insert(header::CACHE_CONTROL, HeaderValue::from_static(cache));
     res
 }

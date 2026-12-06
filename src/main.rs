@@ -9,6 +9,30 @@ use kubeguard::{
     k8s, sync,
 };
 
+async fn shutdown_signal() {
+    let ctrl_c = async {
+        let _ = tokio::signal::ctrl_c().await;
+    };
+
+    #[cfg(unix)]
+    let terminate = async {
+        match tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()) {
+            Ok(mut sig) => {
+                sig.recv().await;
+            }
+            Err(_) => std::future::pending::<()>().await,
+        }
+    };
+
+    #[cfg(not(unix))]
+    let terminate = std::future::pending::<()>();
+
+    tokio::select! {
+        _ = ctrl_c => {}
+        _ = terminate => {}
+    }
+}
+
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
     tracing_subscriber::fmt()
@@ -38,6 +62,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 state.snapshot.clone(),
                 state.updates_tx.clone(),
                 state.metrics.clone(),
+                state.shutdown_rx.clone(),
             );
             *state.rescan_tx.write().await = Some(tx);
             state
@@ -46,10 +71,21 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             warn!(error = %err, "Could not connect to Kubernetes API server on startup; retrying in background");
             let state = AppState::new(None, None, Some(err.to_string()));
             let retry_state = state.clone();
+            let mut retry_shutdown = state.shutdown_rx.clone();
             tokio::spawn(async move {
                 let mut backoff = Duration::from_secs(5);
                 loop {
-                    tokio::time::sleep(backoff).await;
+                    tokio::select! {
+                        res = retry_shutdown.changed() => {
+                            if res.is_err() || *retry_shutdown.borrow() {
+                                break;
+                            }
+                        }
+                        _ = tokio::time::sleep(backoff) => {}
+                    }
+                    if *retry_shutdown.borrow() {
+                        break;
+                    }
                     match k8s::init_client().await {
                         Ok((client, info)) => {
                             info!(
@@ -67,6 +103,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                                 retry_state.snapshot.clone(),
                                 retry_state.updates_tx.clone(),
                                 retry_state.metrics.clone(),
+                                retry_state.shutdown_rx.clone(),
                             );
                             *retry_state.rescan_tx.write().await = Some(tx);
                             break;
@@ -82,10 +119,18 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
     };
 
+    let shutdown_tx = state.shutdown_tx.clone();
     let app = build_router(state);
     let listener = TcpListener::bind(bind_addr).await?;
     info!(%bind_addr, "KubeGuard HTTP server listening");
 
-    axum::serve(listener, app).await?;
+    axum::serve(listener, app)
+        .with_graceful_shutdown(async move {
+            shutdown_signal().await;
+            info!("Shutdown signal received; stopping watchers and releasing leader lease");
+            let _ = shutdown_tx.send(true);
+            tokio::time::sleep(Duration::from_millis(300)).await;
+        })
+        .await?;
     Ok(())
 }

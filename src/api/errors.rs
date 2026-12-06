@@ -6,6 +6,7 @@ use axum::{
 };
 use chrono::Utc;
 use serde::Deserialize;
+use tokio::sync::mpsc::error::TrySendError;
 use tracing::{info, warn};
 
 use crate::{
@@ -15,6 +16,9 @@ use crate::{
     models::{compute_fingerprint, ErrorRecord, IncidentRecord, RemediationRecord},
     validation::is_valid_selector_value,
 };
+
+const MAX_REMEDIATIONS: usize = 200;
+const MAX_REMEDIATION_REASON_LEN: usize = 500;
 
 #[derive(Debug, Default, Deserialize)]
 pub struct ErrorFilterQuery {
@@ -32,6 +36,7 @@ pub struct ExportQuery {
     pub namespace: Option<String>,
     pub severity: Option<String>,
     pub component: Option<String>,
+    pub search: Option<String>,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -155,7 +160,7 @@ pub async fn api_errors_export(
         query.namespace.as_deref(),
         query.severity.as_deref(),
         query.component.as_deref(),
-        None,
+        query.search.as_deref(),
     );
 
     if format == "json" {
@@ -269,16 +274,70 @@ pub async fn api_create_remediation(
             .into_response();
     }
 
+    let target_namespace = match req
+        .target_namespace
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        Some(ns) => {
+            if !is_valid_selector_value(ns) {
+                return (
+                    StatusCode::BAD_REQUEST,
+                    Json(serde_json::json!({ "error": "Invalid targetNamespace" })),
+                )
+                    .into_response();
+            }
+            Some(ns.to_string())
+        }
+        None => None,
+    };
+
+    let reason = req.reason.trim().to_string();
+    if reason.is_empty() || reason.len() > MAX_REMEDIATION_REASON_LEN {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({
+                "error": format!("reason must be 1..={MAX_REMEDIATION_REASON_LEN} characters")
+            })),
+        )
+            .into_response();
+    }
+
+    if let Some(replicas) = req.replicas {
+        if !(0..=100).contains(&replicas) {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(serde_json::json!({ "error": "replicas must be between 0 and 100" })),
+            )
+                .into_response();
+        }
+    } else if req.action == RemediationAction::ScaleWorkload {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "error": "replicas is required for ScaleWorkload" })),
+        )
+            .into_response();
+    }
+
+    let policy = state.remediation_policy.read().await.clone();
+    if !policy.allowed_actions.contains(&req.action) {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "error": "Action is not permitted by policy" })),
+        )
+            .into_response();
+    }
+
     let now = Utc::now().to_rfc3339();
     let fp = compute_fingerprint(&[
         &format!("{:?}", req.action),
         &req.target_kind,
-        req.target_namespace.as_deref().unwrap_or("cluster"),
+        target_namespace.as_deref().unwrap_or("cluster"),
         &req.target_name,
         &now,
     ]);
     let id = format!("rem-{}", &fp[..10]);
-    let policy = state.remediation_policy.read().await.clone();
 
     let phase = if !policy.enabled {
         RemediationPhase::Disabled
@@ -290,10 +349,10 @@ pub async fn api_create_remediation(
         id: id.clone(),
         action: req.action,
         target_kind: req.target_kind,
-        target_namespace: req.target_namespace,
+        target_namespace,
         target_name: req.target_name,
         replicas: req.replicas,
-        reason: req.reason,
+        reason,
         incident_ref: req.incident_ref,
         approval_status: ApprovalStatus::Pending,
         phase,
@@ -306,7 +365,11 @@ pub async fn api_create_remediation(
         }),
         audit_log: vec![format!(
             "{now} requested by {}",
-            req.requested_by.as_deref().unwrap_or("ui-operator")
+            req.requested_by
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or("ui-operator")
         )],
     };
 
@@ -318,7 +381,17 @@ pub async fn api_create_remediation(
         "Recorded remediation request"
     );
 
-    state.remediations.write().await.push(record.clone());
+    {
+        let mut guard = state.remediations.write().await;
+        while guard.len() >= MAX_REMEDIATIONS {
+            let evict_idx = guard
+                .iter()
+                .position(|r| r.approval_status != ApprovalStatus::Pending)
+                .unwrap_or(0);
+            guard.remove(evict_idx);
+        }
+        guard.push(record.clone());
+    }
     (StatusCode::CREATED, Json(record)).into_response()
 }
 
@@ -327,6 +400,15 @@ pub async fn api_approve_remediation(
     Path(id): Path<String>,
     Json(req): Json<ApproveRemediationRequest>,
 ) -> impl IntoResponse {
+    let approved_by = req.approved_by.trim().to_string();
+    if approved_by.is_empty() {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "error": "approvedBy must not be empty" })),
+        )
+            .into_response();
+    }
+
     let policy = state.remediation_policy.read().await.clone();
     let now = Utc::now().to_rfc3339();
 
@@ -339,12 +421,21 @@ pub async fn api_approve_remediation(
             .into_response();
     };
 
+    if item.approval_status != ApprovalStatus::Pending {
+        return (
+            StatusCode::CONFLICT,
+            Json(serde_json::json!({ "error": "Remediation has already been finalized" })),
+        )
+            .into_response();
+    }
+
     if !req.approve {
         item.approval_status = ApprovalStatus::Rejected;
         item.phase = RemediationPhase::Rejected;
+        item.message = Some(format!("Rejected by {approved_by}"));
         item.audit_log
-            .push(format!("{now} rejected by {}", req.approved_by));
-        info!(audit = "remediation_rejected", id = %item.id, by = %req.approved_by);
+            .push(format!("{now} rejected by {approved_by}"));
+        info!(audit = "remediation_rejected", id = %item.id, by = %approved_by);
         return (StatusCode::OK, Json(item.clone())).into_response();
     }
 
@@ -362,16 +453,49 @@ pub async fn api_approve_remediation(
     item.approval_status = ApprovalStatus::Approved;
     item.phase = RemediationPhase::Approved;
     item.audit_log
-        .push(format!("{now} approved by {}", req.approved_by));
+        .push(format!("{now} approved by {approved_by}"));
 
-    if item.action == RemediationAction::RerunCollection {
-        if let Some(tx) = state.rescan_tx.read().await.as_ref() {
-            let _ = tx.try_send(());
-            item.phase = RemediationPhase::Succeeded;
+    match item.action {
+        RemediationAction::RerunCollection | RemediationAction::RefreshLogs => {
+            match state.rescan_tx.read().await.as_ref() {
+                Some(tx) => match tx.try_send(()) {
+                    Ok(()) | Err(TrySendError::Full(())) => {
+                        item.phase = RemediationPhase::Succeeded;
+                        item.executed_at = Some(now.clone());
+                        item.message = Some(format!("Triggered {:?}", item.action));
+                        item.audit_log
+                            .push(format!("{now} executed {:?}", item.action));
+                    }
+                    Err(TrySendError::Closed(())) => {
+                        item.phase = RemediationPhase::Failed;
+                        item.executed_at = Some(now.clone());
+                        item.message =
+                            Some("Kubernetes monitor loop channel is closed".to_string());
+                        item.audit_log
+                            .push(format!("{now} failed: monitor channel closed"));
+                    }
+                },
+                None => {
+                    item.phase = RemediationPhase::Failed;
+                    item.executed_at = Some(now.clone());
+                    item.message = Some("Kubernetes monitor loop is not connected".to_string());
+                    item.audit_log
+                        .push(format!("{now} failed: Kubernetes client disconnected"));
+                }
+            }
+        }
+        RemediationAction::RestartRollout
+        | RemediationAction::DeleteFailedPod
+        | RemediationAction::ScaleWorkload => {
+            item.phase = RemediationPhase::Failed;
             item.executed_at = Some(now.clone());
-            item.message = Some("Triggered immediate cluster rescan".to_string());
-            item.audit_log
-                .push(format!("{now} executed RerunCollection"));
+            item.message = Some(
+                "Read-only RBAC mode: cluster-mutating remediation is not executed automatically; run the suggested kubectl command manually"
+                    .to_string(),
+            );
+            item.audit_log.push(format!(
+                "{now} skipped execution in strict read-only RBAC mode"
+            ));
         }
     }
 
@@ -379,8 +503,9 @@ pub async fn api_approve_remediation(
         audit = "remediation_approved",
         id = %item.id,
         action = ?item.action,
-        by = %req.approved_by,
-        "Remediation approved"
+        phase = ?item.phase,
+        by = %approved_by,
+        "Remediation processed"
     );
 
     (StatusCode::OK, Json(item.clone())).into_response()

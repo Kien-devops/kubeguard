@@ -54,36 +54,51 @@ pub async fn api_events_stream(
 ) -> Sse<impl Stream<Item = Result<SseEvent, Infallible>>> {
     let rx = state.updates_tx.subscribe();
     let snapshot_arc = state.snapshot.clone();
+    let shutdown_rx = state.shutdown_rx.clone();
     state.metrics.sse_clients.fetch_add(1, Ordering::Relaxed);
     let guard = SseClientGuard {
         metrics: state.metrics.clone(),
     };
 
     let stream = stream::unfold(
-        (true, snapshot_arc, rx, guard),
-        |(first, snap_arc, mut rx, guard)| async move {
+        (true, snapshot_arc, rx, guard, shutdown_rx),
+        |(first, snap_arc, mut rx, guard, mut shutdown_rx)| async move {
+            if *shutdown_rx.borrow() {
+                return None;
+            }
             if first {
                 let current = snap_arc.read().await.clone();
                 let data = serde_json::to_string(&*current).unwrap_or_else(|_| "{}".to_string());
                 let event = SseEvent::default().event("snapshot").data(data);
-                return Some((Ok(event), (false, snap_arc, rx, guard)));
+                return Some((Ok(event), (false, snap_arc, rx, guard, shutdown_rx)));
             }
 
-            match rx.recv().await {
-                Ok(next_snap) => {
-                    let data =
-                        serde_json::to_string(&*next_snap).unwrap_or_else(|_| "{}".to_string());
-                    let event = SseEvent::default().event("snapshot").data(data);
-                    Some((Ok(event), (false, snap_arc, rx, guard)))
+            loop {
+                tokio::select! {
+                    changed = shutdown_rx.changed() => {
+                        if changed.is_err() || *shutdown_rx.borrow() {
+                            return None;
+                        }
+                    }
+                    recv_res = rx.recv() => {
+                        match recv_res {
+                            Ok(next_snap) => {
+                                let data =
+                                    serde_json::to_string(&*next_snap).unwrap_or_else(|_| "{}".to_string());
+                                let event = SseEvent::default().event("snapshot").data(data);
+                                return Some((Ok(event), (false, snap_arc, rx, guard, shutdown_rx)));
+                            }
+                            Err(broadcast::error::RecvError::Lagged(_)) => {
+                                let current = snap_arc.read().await.clone();
+                                let data =
+                                    serde_json::to_string(&*current).unwrap_or_else(|_| "{}".to_string());
+                                let event = SseEvent::default().event("snapshot").data(data);
+                                return Some((Ok(event), (false, snap_arc, rx, guard, shutdown_rx)));
+                            }
+                            Err(broadcast::error::RecvError::Closed) => return None,
+                        }
+                    }
                 }
-                Err(broadcast::error::RecvError::Lagged(_)) => {
-                    let current = snap_arc.read().await.clone();
-                    let data =
-                        serde_json::to_string(&*current).unwrap_or_else(|_| "{}".to_string());
-                    let event = SseEvent::default().event("snapshot").data(data);
-                    Some((Ok(event), (false, snap_arc, rx, guard)))
-                }
-                Err(broadcast::error::RecvError::Closed) => None,
             }
         },
     );
@@ -152,6 +167,10 @@ pub async fn api_resource_events(
         ListParams::default().fields(&selectors.join(","))
     };
 
+    state
+        .metrics
+        .k8s_api_requests_total
+        .fetch_add(1, Ordering::Relaxed);
     match retry_k8s(
         "api_list_events",
         DEFAULT_K8S_REQUEST_TIMEOUT,
@@ -183,11 +202,17 @@ pub async fn api_resource_events(
             }
             (StatusCode::OK, headers, Json(paged)).into_response()
         }
-        Err(err) => (
-            StatusCode::BAD_GATEWAY,
-            Json(serde_json::json!({ "error": err.to_string() })),
-        )
-            .into_response(),
+        Err(err) => {
+            state
+                .metrics
+                .k8s_api_errors_total
+                .fetch_add(1, Ordering::Relaxed);
+            (
+                StatusCode::BAD_GATEWAY,
+                Json(serde_json::json!({ "error": err.to_string() })),
+            )
+                .into_response()
+        }
     }
 }
 

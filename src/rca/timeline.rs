@@ -33,7 +33,10 @@ pub fn build_timeline_for_findings(findings: &[&ErrorRecord]) -> Vec<TimelineEve
         }
 
         if let Some(snippet) = &f.log_snippet {
-            let first_line = snippet.lines().next().unwrap_or("Log pattern matched");
+            let first_line = snippet
+                .lines()
+                .find(|l| !l.trim().is_empty() && !l.starts_with('['))
+                .unwrap_or("Log pattern matched");
             events.push(TimelineEvent {
                 timestamp: f.last_seen.clone().unwrap_or_else(|| f.timestamp.clone()),
                 kind: "Logs".to_string(),

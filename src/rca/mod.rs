@@ -15,11 +15,40 @@ use crate::{
     },
 };
 
+fn build_pvc_owner_groups(
+    snapshot: &MonitorSnapshot,
+    replicaset_owners: &HashMap<(String, String), String>,
+) -> HashMap<(String, String), String> {
+    let mut map = HashMap::new();
+    for pod in &snapshot.pods {
+        if pod.phase != "Pending" || pod.issue.is_none() || pod.pvc_refs.is_empty() {
+            continue;
+        }
+        if let (Some(okind), Some(oname)) = (&pod.owner_kind, &pod.owner_name) {
+            let group_label = if okind == "ReplicaSet" {
+                if let Some(dep) = replicaset_owners.get(&(pod.namespace.clone(), oname.clone())) {
+                    format!("Deployment/{dep}")
+                } else {
+                    format!("{okind}/{oname}")
+                }
+            } else {
+                format!("{okind}/{oname}")
+            };
+            for pvc in &pod.pvc_refs {
+                map.entry((pod.namespace.clone(), pvc.clone()))
+                    .or_insert_with(|| group_label.clone());
+            }
+        }
+    }
+    map
+}
+
 /// Determine a grouping key for related findings so they are correlated into a single Incident.
 fn incident_group_key(
     err: &ErrorRecord,
     snapshot: &MonitorSnapshot,
     replicaset_owners: &HashMap<(String, String), String>,
+    pvc_owner_groups: &HashMap<(String, String), String>,
 ) -> (Option<String>, String) {
     let ns = err.namespace.clone();
     let ns_str = ns.as_deref().unwrap_or("default");
@@ -47,6 +76,11 @@ fn incident_group_key(
     }
 
     if err.resource_kind == "PersistentVolumeClaim" {
+        if let Some(owner_group) =
+            pvc_owner_groups.get(&(ns_str.to_string(), err.resource_name.clone()))
+        {
+            return (ns, owner_group.clone());
+        }
         return (ns, format!("PVC/{}", err.resource_name));
     }
 
@@ -59,10 +93,11 @@ pub fn analyze_snapshot(
     replicaset_owners: &HashMap<(String, String), String>,
 ) {
     snapshot.topology = build_topology_graph(snapshot, replicaset_owners);
+    let pvc_owner_groups = build_pvc_owner_groups(snapshot, replicaset_owners);
 
     let mut groups: BTreeMap<(Option<String>, String), Vec<&ErrorRecord>> = BTreeMap::new();
     for err in &snapshot.errors {
-        let key = incident_group_key(err, snapshot, replicaset_owners);
+        let key = incident_group_key(err, snapshot, replicaset_owners, &pvc_owner_groups);
         groups.entry(key).or_default().push(err);
     }
 

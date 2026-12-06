@@ -19,5 +19,14 @@ Generated: 2026-12-06
 - Log responses are bounded (`MAX_LOG_SNIPPET_BYTES = 16 KiB`, `MAX_API_LOG_BYTES = 256 KiB`) and ANSI-stripped.
 - `/api/errors/export` rejects unsupported formats with HTTP `400 Bad Request`.
 
-## 4. Image Vulnerability Scan
+## 4. Live Runtime & RBAC Verification (EC2 k3s)
+
+- `kubectl auth can-i get secrets --as=system:serviceaccount:kubeguard-system:kubeguard` -> `no`
+- `kubectl auth can-i list secrets --as=system:serviceaccount:kubeguard-system:kubeguard` -> `no`
+- Runtime Pod (`kubeguard-7cbc7dcc48-4j55j`, image `ghcr.io/kien-devops/kubeguard:sha-b03806f`):
+  - `runAsNonRoot: true`, `runAsUser: 65532`, `runAsGroup: 65532`, `seccompProfile.type: RuntimeDefault`
+  - `allowPrivilegeEscalation: false`, `readOnlyRootFilesystem: true`, `capabilities.drop: ["ALL"]`
+- `/api/policies`: `remediation.enabled: false`, `requireApproval: true`.
+
+## 5. Image Vulnerability Scan
 - Docker/Trivy/Docker Scout not available in this environment (`docker not found`).

@@ -2,7 +2,8 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 
 use k8s_openapi::api::{
     core::v1::{Endpoints, Service},
-    networking::v1::Ingress,
+    discovery::v1::EndpointSlice,
+    networking::v1::{Ingress, IngressBackend},
 };
 use kube::ResourceExt;
 
@@ -17,10 +18,63 @@ use crate::{
 
 pub struct NetworkInputs<'a> {
     pub services: &'a [Service],
+    pub endpoint_slices: &'a [EndpointSlice],
     pub endpoints: &'a [Endpoints],
     pub endpoints_ok: bool,
     pub ingresses: &'a [Ingress],
     pub service_list_failed: bool,
+}
+
+fn check_ingress_backend(
+    backend: &IngressBackend,
+    ns: &str,
+    service_list_failed: bool,
+    service_ports: &HashMap<(String, String), HashSet<i32>>,
+    service_names_by_ns: &HashMap<String, BTreeMap<String, HashSet<String>>>,
+    backend_services: &mut Vec<String>,
+    missing_backends: &mut Vec<String>,
+) {
+    let Some(svc_backend) = &backend.service else {
+        return;
+    };
+    let target_svc = &svc_backend.name;
+    if !backend_services.contains(target_svc) {
+        backend_services.push(target_svc.clone());
+    }
+    let port_exists = match service_ports.get(&(ns.to_string(), target_svc.clone())) {
+        None => {
+            if !service_list_failed {
+                let msg = format!("Service '{target_svc}' not found");
+                if !missing_backends.contains(&msg) {
+                    missing_backends.push(msg);
+                }
+            }
+            return;
+        }
+        Some(ports) => {
+            if let Some(p) = &svc_backend.port {
+                if let Some(num) = p.number {
+                    ports.contains(&num)
+                } else if let Some(pname) = &p.name {
+                    service_names_by_ns
+                        .get(ns)
+                        .and_then(|m| m.get(target_svc))
+                        .map(|names| names.contains(pname))
+                        .unwrap_or(false)
+                } else {
+                    true
+                }
+            } else {
+                true
+            }
+        }
+    };
+    if !port_exists {
+        let msg = format!("Service '{target_svc}' missing target port");
+        if !missing_backends.contains(&msg) {
+            missing_backends.push(msg);
+        }
+    }
 }
 
 pub fn collect_network(
@@ -36,32 +90,76 @@ pub fn collect_network(
 ) {
     let NetworkInputs {
         services,
+        endpoint_slices,
         endpoints,
         endpoints_ok,
         ingresses,
         service_list_failed,
     } = inputs;
-    let mut ready_ep_map: HashMap<(String, String), (usize, Vec<String>)> = HashMap::new();
-    for ep in endpoints {
-        let ns = ep.namespace().unwrap_or_else(|| "default".to_string());
-        let name = ep.name_any();
-        let mut count = 0usize;
-        let mut target_pods = Vec::new();
-        for subset in ep.subsets.as_deref().unwrap_or(&[]) {
-            for addr in subset.addresses.as_deref().unwrap_or(&[]) {
-                count += 1;
-                if let Some(target) = addr.target_ref.as_ref() {
+
+    let mut ready_ep_map: HashMap<(String, String), (HashSet<String>, Vec<String>)> =
+        HashMap::new();
+
+    if !endpoint_slices.is_empty() || endpoints.is_empty() {
+        for slice in endpoint_slices {
+            let ns = slice.namespace().unwrap_or_else(|| "default".to_string());
+            let Some(svc_name) = slice
+                .metadata
+                .labels
+                .as_ref()
+                .and_then(|l| l.get("kubernetes.io/service-name"))
+                .cloned()
+            else {
+                continue;
+            };
+            let entry = ready_ep_map
+                .entry((ns, svc_name))
+                .or_insert_with(|| (HashSet::new(), Vec::new()));
+            for ep in &slice.endpoints {
+                let is_ready = ep
+                    .conditions
+                    .as_ref()
+                    .map(|c| c.ready.unwrap_or(true) && !c.terminating.unwrap_or(false))
+                    .unwrap_or(true);
+                if !is_ready {
+                    continue;
+                }
+                for addr in &ep.addresses {
+                    entry.0.insert(addr.clone());
+                }
+                if let Some(target) = ep.target_ref.as_ref() {
                     if target.kind.as_deref() == Some("Pod") {
                         if let Some(pod_name) = target.name.as_ref() {
-                            if !target_pods.contains(pod_name) {
-                                target_pods.push(pod_name.clone());
+                            if !entry.1.contains(pod_name) {
+                                entry.1.push(pod_name.clone());
                             }
                         }
                     }
                 }
             }
         }
-        ready_ep_map.insert((ns, name), (count, target_pods));
+    } else {
+        for ep in endpoints {
+            let ns = ep.namespace().unwrap_or_else(|| "default".to_string());
+            let name = ep.name_any();
+            let entry = ready_ep_map
+                .entry((ns, name))
+                .or_insert_with(|| (HashSet::new(), Vec::new()));
+            for subset in ep.subsets.as_deref().unwrap_or(&[]) {
+                for addr in subset.addresses.as_deref().unwrap_or(&[]) {
+                    entry.0.insert(addr.ip.clone());
+                    if let Some(target) = addr.target_ref.as_ref() {
+                        if target.kind.as_deref() == Some("Pod") {
+                            if let Some(pod_name) = target.name.as_ref() {
+                                if !entry.1.contains(pod_name) {
+                                    entry.1.push(pod_name.clone());
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
     }
 
     let mut service_ports: HashMap<(String, String), HashSet<i32>> = HashMap::new();
@@ -108,7 +206,7 @@ pub fn collect_network(
             .unwrap_or(false);
         let (ready_endpoints, target_pods) = ready_ep_map
             .get(&(ns.clone(), name.clone()))
-            .cloned()
+            .map(|(addrs, pods)| (addrs.len(), pods.clone()))
             .unwrap_or((0, Vec::new()));
         let healthy =
             !endpoints_ok || !has_selector || svc_type == "ExternalName" || ready_endpoints > 0;
@@ -188,49 +286,34 @@ pub fn collect_network(
         let mut missing_backends = Vec::new();
         let mut backend_services = Vec::new();
 
-        if let Some(rules) = ing.spec.as_ref().and_then(|s| s.rules.as_ref()) {
-            for rule in rules {
-                if let Some(h) = &rule.host {
-                    hosts.push(h.clone());
-                }
-                if let Some(http) = &rule.http {
-                    for path in &http.paths {
-                        if let Some(svc_backend) = &path.backend.service {
-                            let target_svc = &svc_backend.name;
-                            if !backend_services.contains(target_svc) {
-                                backend_services.push(target_svc.clone());
-                            }
-                            let port_exists =
-                                match service_ports.get(&(ns.clone(), target_svc.clone())) {
-                                    None => {
-                                        if !service_list_failed {
-                                            missing_backends
-                                                .push(format!("Service '{target_svc}' not found"));
-                                        }
-                                        continue;
-                                    }
-                                    Some(ports) => {
-                                        if let Some(p) = &svc_backend.port {
-                                            if let Some(num) = p.number {
-                                                ports.contains(&num)
-                                            } else if let Some(pname) = &p.name {
-                                                service_names_by_ns
-                                                    .get(&ns)
-                                                    .and_then(|m| m.get(target_svc))
-                                                    .map(|names| names.contains(pname))
-                                                    .unwrap_or(false)
-                                            } else {
-                                                true
-                                            }
-                                        } else {
-                                            true
-                                        }
-                                    }
-                                };
-                            if !port_exists {
-                                missing_backends
-                                    .push(format!("Service '{target_svc}' missing target port"));
-                            }
+        if let Some(spec) = ing.spec.as_ref() {
+            if let Some(default_backend) = spec.default_backend.as_ref() {
+                check_ingress_backend(
+                    default_backend,
+                    &ns,
+                    service_list_failed,
+                    &service_ports,
+                    &service_names_by_ns,
+                    &mut backend_services,
+                    &mut missing_backends,
+                );
+            }
+            if let Some(rules) = spec.rules.as_ref() {
+                for rule in rules {
+                    if let Some(h) = &rule.host {
+                        hosts.push(h.clone());
+                    }
+                    if let Some(http) = &rule.http {
+                        for path in &http.paths {
+                            check_ingress_backend(
+                                &path.backend,
+                                &ns,
+                                service_list_failed,
+                                &service_ports,
+                                &service_names_by_ns,
+                                &mut backend_services,
+                                &mut missing_backends,
+                            );
                         }
                     }
                 }

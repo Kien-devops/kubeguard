@@ -22,12 +22,15 @@ use kube::{
     Api, Client, ResourceExt,
 };
 use serde_json::json;
-use tokio::sync::{broadcast, mpsc, RwLock};
+use tokio::sync::{broadcast, mpsc, watch, RwLock};
 use tracing::{debug, info, warn};
 
 use crate::{
     collectors::collect_snapshot_with_status,
-    crd::{Incident, SystemError, SystemMonitor, SystemMonitorSpec, SystemMonitorStatus},
+    crd::{
+        ErrorSeverity, ErrorSummaryCount, Incident, IncidentSpec, SystemError, SystemErrorSpec,
+        SystemMonitor, SystemMonitorSpec, SystemMonitorStatus,
+    },
     k8s::{retry_k8s, DEFAULT_K8S_REQUEST_TIMEOUT, DEFAULT_K8S_RETRIES},
     lifecycle::FindingTracker,
     metrics::MetricsRegistry,
@@ -42,38 +45,187 @@ const FIELD_MANAGER: &str = "kubeguard-operator";
 const LEADER_LEASE_NAME: &str = "kubeguard-leader";
 const LEASE_DURATION_SECONDS: i32 = 15;
 const LEASE_RENEW_INTERVAL: Duration = Duration::from_secs(5);
+const MIN_EVENT_SCAN_COOLDOWN: Duration = Duration::from_secs(5);
+
+/// Track `SystemMonitor` generations so status-only patches do not trigger rescan loops.
+pub fn track_monitor_generation(
+    generations: &mut HashMap<String, Option<i64>>,
+    event: &WatcherEvent<SystemMonitor>,
+) -> bool {
+    match event {
+        WatcherEvent::Init => {
+            generations.clear();
+            false
+        }
+        WatcherEvent::InitApply(mon) => {
+            let key = format!("{}/{}", mon.namespace().unwrap_or_default(), mon.name_any());
+            generations.insert(key, mon.metadata.generation);
+            false
+        }
+        WatcherEvent::InitDone => true,
+        WatcherEvent::Apply(mon) => {
+            let key = format!("{}/{}", mon.namespace().unwrap_or_default(), mon.name_any());
+            let new_gen = mon.metadata.generation;
+            match generations.get(&key) {
+                Some(prev) if *prev == new_gen => false,
+                _ => {
+                    generations.insert(key, new_gen);
+                    true
+                }
+            }
+        }
+        WatcherEvent::Delete(mon) => {
+            let key = format!("{}/{}", mon.namespace().unwrap_or_default(), mon.name_any());
+            generations.remove(&key);
+            true
+        }
+    }
+}
+
+/// Compare two `SystemErrorSpec`s ignoring volatile scan timestamps and occurrence counters.
+pub fn system_error_spec_changed(existing: &SystemErrorSpec, desired: &SystemErrorSpec) -> bool {
+    existing.severity != desired.severity
+        || existing.component != desired.component
+        || existing.namespace != desired.namespace
+        || existing.resource_kind != desired.resource_kind
+        || existing.resource_name != desired.resource_name
+        || existing.symptom != desired.symptom
+        || existing.events != desired.events
+        || existing.log_snippet != desired.log_snippet
+        || existing.suggested_commands != desired.suggested_commands
+        || existing.fingerprint != desired.fingerprint
+        || existing.resolved_at != desired.resolved_at
+        || existing.status != desired.status
+        || existing.confidence != desired.confidence
+        || existing.impact != desired.impact
+        || existing.evidence_refs != desired.evidence_refs
+        || existing.related_resources != desired.related_resources
+        || existing.recommended_actions != desired.recommended_actions
+        || existing.runbook_url != desired.runbook_url
+}
+
+/// Compare two `IncidentSpec`s ignoring volatile timeline window timestamps.
+pub fn incident_spec_changed(existing: &IncidentSpec, desired: &IncidentSpec) -> bool {
+    existing.title != desired.title
+        || existing.severity != desired.severity
+        || existing.namespace != desired.namespace
+        || existing.phase != desired.phase
+        || existing.root_cause_candidates != desired.root_cause_candidates
+        || existing.confidence != desired.confidence
+        || existing.finding_refs != desired.finding_refs
+        || existing.related_resources != desired.related_resources
+        || existing.evidence_count != desired.evidence_count
+        || existing.recommended_actions != desired.recommended_actions
+        || existing.fingerprint != desired.fingerprint
+}
 
 /// Spawn Kubernetes watchers and the periodic/event-driven reconciliation loop.
-/// Returns the `mpsc::Sender<()>` so API/remediation triggers can request an immediate rescan.
+/// Returns the manual rescan `mpsc::Sender<()>` so API/remediation triggers bypass event cooldown.
 pub fn spawn_monitor_loop(
     client: Client,
     default_namespace: String,
     snapshot: Arc<RwLock<Arc<MonitorSnapshot>>>,
     updates_tx: broadcast::Sender<Arc<MonitorSnapshot>>,
     metrics: MetricsRegistry,
+    mut shutdown_rx: watch::Receiver<bool>,
 ) -> mpsc::Sender<()> {
-    let (notify_tx, mut notify_rx) = mpsc::channel::<()>(16);
-    let is_leader =
-        spawn_leader_election(client.clone(), default_namespace.clone(), metrics.clone());
+    let (manual_tx, mut manual_rx) = mpsc::channel::<()>(16);
+    let (event_tx, mut event_rx) = mpsc::channel::<()>(32);
 
-    spawn_resource_watcher::<Pod>(client.clone(), notify_tx.clone(), "Pod");
-    spawn_resource_watcher::<Node>(client.clone(), notify_tx.clone(), "Node");
-    spawn_resource_watcher::<Event>(client.clone(), notify_tx.clone(), "Event");
-    spawn_resource_watcher::<SystemMonitor>(client.clone(), notify_tx.clone(), "SystemMonitor");
+    let is_leader = spawn_leader_election(
+        client.clone(),
+        default_namespace.clone(),
+        metrics.clone(),
+        shutdown_rx.clone(),
+    );
 
-    let tx_clone = notify_tx.clone();
+    spawn_resource_watcher::<Pod>(
+        client.clone(),
+        event_tx.clone(),
+        "Pod",
+        WatcherConfig::default(),
+        shutdown_rx.clone(),
+    );
+    spawn_resource_watcher::<Node>(
+        client.clone(),
+        event_tx.clone(),
+        "Node",
+        WatcherConfig::default(),
+        shutdown_rx.clone(),
+    );
+    spawn_warning_event_watcher(client.clone(), event_tx.clone(), shutdown_rx.clone());
+    spawn_system_monitor_watcher(client.clone(), event_tx, shutdown_rx.clone());
+
+    let manual_tx_init = manual_tx.clone();
     tokio::spawn(async move {
-        let _ = tx_clone.try_send(());
+        let _ = manual_tx_init.try_send(());
         let mut scan_interval = Duration::from_secs(30);
         let mut tracker = FindingTracker::new();
+        let mut last_scan_finished: Option<tokio::time::Instant> = None;
 
         loop {
+            if *shutdown_rx.borrow() {
+                break;
+            }
+
+            let mut is_manual = false;
             tokio::select! {
-                _ = notify_rx.recv() => {
-                    tokio::time::sleep(Duration::from_millis(750)).await;
-                    while notify_rx.try_recv().is_ok() {}
+                res = shutdown_rx.changed() => {
+                    if res.is_err() || *shutdown_rx.borrow() {
+                        break;
+                    }
+                    continue;
+                }
+                Some(_) = manual_rx.recv() => {
+                    while manual_rx.try_recv().is_ok() {}
+                    while event_rx.try_recv().is_ok() {}
+                    is_manual = true;
+                }
+                Some(_) = event_rx.recv() => {
+                    tokio::select! {
+                        res = shutdown_rx.changed() => {
+                            if res.is_err() || *shutdown_rx.borrow() {
+                                break;
+                            }
+                        }
+                        Some(_) = manual_rx.recv() => {
+                            while manual_rx.try_recv().is_ok() {}
+                            is_manual = true;
+                        }
+                        _ = tokio::time::sleep(Duration::from_millis(750)) => {}
+                    }
+                    while event_rx.try_recv().is_ok() {}
                 }
                 _ = tokio::time::sleep(scan_interval) => {}
+            }
+
+            if *shutdown_rx.borrow() {
+                break;
+            }
+
+            if !is_manual {
+                if let Some(last) = last_scan_finished {
+                    let elapsed = last.elapsed();
+                    if elapsed < MIN_EVENT_SCAN_COOLDOWN {
+                        let wait = MIN_EVENT_SCAN_COOLDOWN - elapsed;
+                        tokio::select! {
+                            res = shutdown_rx.changed() => {
+                                if res.is_err() || *shutdown_rx.borrow() {
+                                    break;
+                                }
+                            }
+                            Some(_) = manual_rx.recv() => {
+                                while manual_rx.try_recv().is_ok() {}
+                            }
+                            _ = tokio::time::sleep(wait) => {}
+                        }
+                        while event_rx.try_recv().is_ok() {}
+                    }
+                }
+            }
+
+            if *shutdown_rx.borrow() {
+                break;
             }
 
             let (active_monitor, raw_spec) =
@@ -93,6 +245,24 @@ pub fn spawn_monitor_loop(
                 .clone()
                 .unwrap_or_else(|| Utc::now().to_rfc3339());
             outcome.snapshot.errors = tracker.apply(outcome.snapshot.errors, &now);
+
+            let critical_count = outcome
+                .snapshot
+                .errors
+                .iter()
+                .filter(|e| e.severity == ErrorSeverity::Critical)
+                .count() as i32;
+            let warning_count = outcome
+                .snapshot
+                .errors
+                .iter()
+                .filter(|e| e.severity == ErrorSeverity::Warning)
+                .count() as i32;
+            outcome.snapshot.status.active_errors = ErrorSummaryCount {
+                critical: critical_count,
+                warning: warning_count,
+                total: critical_count + warning_count,
+            };
 
             analyze_snapshot(&mut outcome.snapshot, &outcome.replicaset_owners);
 
@@ -127,7 +297,7 @@ pub fn spawn_monitor_loop(
                 is_leader: leader,
             });
 
-            if leader {
+            if leader && !*shutdown_rx.borrow() {
                 reconcile_system_errors(
                     &client,
                     &default_namespace,
@@ -149,7 +319,7 @@ pub fn spawn_monitor_loop(
                         .await;
                 }
             } else {
-                debug!("Standby replica: skipping CRD write reconciliation");
+                debug!("Standby replica or shutting down: skipping CRD write reconciliation");
             }
 
             let shared_snapshot = Arc::new(outcome.snapshot);
@@ -158,27 +328,37 @@ pub fn spawn_monitor_loop(
                 *guard = shared_snapshot.clone();
             }
             let _ = updates_tx.send(shared_snapshot);
+            last_scan_finished = Some(tokio::time::Instant::now());
         }
     });
 
-    notify_tx
+    manual_tx
 }
 
 fn spawn_leader_election(
     client: Client,
     namespace: String,
     metrics: MetricsRegistry,
+    mut shutdown_rx: watch::Receiver<bool>,
 ) -> Arc<AtomicBool> {
     let is_leader = Arc::new(AtomicBool::new(false));
     let flag = is_leader.clone();
-    let holder_id = std::env::var("HOSTNAME")
+    let base_host = std::env::var("HOSTNAME")
         .ok()
         .filter(|s| !s.is_empty())
-        .unwrap_or_else(|| format!("kubeguard-{}", std::process::id()));
+        .unwrap_or_else(|| "kubeguard".to_string());
+    let holder_id = format!(
+        "{base_host}-{}-{:x}",
+        std::process::id(),
+        Utc::now().timestamp_subsec_nanos()
+    );
 
     tokio::spawn(async move {
         let api: Api<Lease> = Api::namespaced(client, &namespace);
         loop {
+            if *shutdown_rx.borrow() {
+                break;
+            }
             let acquired = try_acquire_or_renew_lease(&api, &namespace, &holder_id).await;
             let prev = flag.swap(acquired, Ordering::Release);
             metrics.is_leader.store(acquired, Ordering::Relaxed);
@@ -187,11 +367,44 @@ fn spawn_leader_election(
             } else if !acquired && prev {
                 warn!(audit = "leader_lost", holder = %holder_id, namespace = %namespace, "Lost KubeGuard leader lease");
             }
-            tokio::time::sleep(LEASE_RENEW_INTERVAL).await;
+
+            tokio::select! {
+                res = shutdown_rx.changed() => {
+                    if res.is_err() || *shutdown_rx.borrow() {
+                        break;
+                    }
+                }
+                _ = tokio::time::sleep(LEASE_RENEW_INTERVAL) => {}
+            }
+        }
+
+        if flag.swap(false, Ordering::Release) {
+            metrics.is_leader.store(false, Ordering::Relaxed);
+            release_leader_lease(&api, &holder_id).await;
+            info!(audit = "leader_released", holder = %holder_id, namespace = %namespace, "Released KubeGuard leader lease on shutdown");
         }
     });
 
     is_leader
+}
+
+async fn release_leader_lease(api: &Api<Lease>, holder_id: &str) {
+    if let Ok(Ok(Some(mut lease))) =
+        tokio::time::timeout(Duration::from_secs(5), api.get_opt(LEADER_LEASE_NAME)).await
+    {
+        if let Some(spec) = lease.spec.as_mut() {
+            if spec.holder_identity.as_deref() == Some(holder_id) {
+                spec.holder_identity = None;
+                spec.lease_duration_seconds = Some(0);
+                spec.renew_time = Some(MicroTime(Utc::now()));
+                let _ = tokio::time::timeout(
+                    Duration::from_secs(5),
+                    api.replace(LEADER_LEASE_NAME, &PostParams::default(), &lease),
+                )
+                .await;
+            }
+        }
+    }
 }
 
 async fn try_acquire_or_renew_lease(api: &Api<Lease>, namespace: &str, holder_id: &str) -> bool {
@@ -219,10 +432,19 @@ async fn try_acquire_or_renew_lease(api: &Api<Lease>, namespace: &str, holder_id
                     ..Default::default()
                 }),
             };
-            match api.create(&PostParams::default(), &lease).await {
-                Ok(_) => true,
-                Err(err) => {
+            match tokio::time::timeout(
+                DEFAULT_K8S_REQUEST_TIMEOUT,
+                api.create(&PostParams::default(), &lease),
+            )
+            .await
+            {
+                Ok(Ok(_)) => true,
+                Ok(Err(err)) => {
                     debug!(error = %err, "Failed to create leader Lease");
+                    false
+                }
+                Err(_) => {
+                    debug!("Timed out creating leader Lease");
                     false
                 }
             }
@@ -249,13 +471,19 @@ async fn try_acquire_or_renew_lease(api: &Api<Lease>, namespace: &str, holder_id
                     spec.acquire_time = Some(now_micro);
                     spec.lease_transitions = Some(spec.lease_transitions.unwrap_or(0) + 1);
                 }
-                match api
-                    .replace(LEADER_LEASE_NAME, &PostParams::default(), &lease)
-                    .await
+                match tokio::time::timeout(
+                    DEFAULT_K8S_REQUEST_TIMEOUT,
+                    api.replace(LEADER_LEASE_NAME, &PostParams::default(), &lease),
+                )
+                .await
                 {
-                    Ok(_) => true,
-                    Err(err) => {
+                    Ok(Ok(_)) => true,
+                    Ok(Err(err)) => {
                         debug!(error = %err, "Failed to renew/acquire leader Lease");
+                        false
+                    }
+                    Err(_) => {
+                        debug!("Timed out renewing/acquiring leader Lease");
                         false
                     }
                 }
@@ -270,8 +498,13 @@ async fn try_acquire_or_renew_lease(api: &Api<Lease>, namespace: &str, holder_id
     }
 }
 
-fn spawn_resource_watcher<K>(client: Client, notify_tx: mpsc::Sender<()>, label: &'static str)
-where
+fn spawn_resource_watcher<K>(
+    client: Client,
+    notify_tx: mpsc::Sender<()>,
+    label: &'static str,
+    config: WatcherConfig,
+    mut shutdown_rx: watch::Receiver<bool>,
+) where
     K: kube::Resource<DynamicType = ()>
         + Clone
         + std::fmt::Debug
@@ -281,16 +514,121 @@ where
 {
     tokio::spawn(async move {
         let api: Api<K> = Api::all(client);
-        let mut stream = Box::pin(watcher(api, WatcherConfig::default()));
-        while let Some(event) = stream.next().await {
-            match event {
-                Ok(WatcherEvent::Apply(_) | WatcherEvent::Delete(_) | WatcherEvent::InitDone) => {
-                    let _ = notify_tx.try_send(());
+        let mut stream = Box::pin(watcher(api, config));
+        loop {
+            tokio::select! {
+                res = shutdown_rx.changed() => {
+                    if res.is_err() || *shutdown_rx.borrow() {
+                        break;
+                    }
                 }
-                Ok(_) => {}
-                Err(err) => {
-                    debug!(resource = label, error = %err, "Watcher stream error (retrying)");
-                    tokio::time::sleep(Duration::from_secs(5)).await;
+                item = stream.next() => {
+                    match item {
+                        Some(Ok(WatcherEvent::Apply(_) | WatcherEvent::Delete(_) | WatcherEvent::InitDone)) => {
+                            let _ = notify_tx.try_send(());
+                        }
+                        Some(Ok(_)) => {}
+                        Some(Err(err)) => {
+                            debug!(resource = label, error = %err, "Watcher stream error (retrying)");
+                            tokio::select! {
+                                res = shutdown_rx.changed() => {
+                                    if res.is_err() || *shutdown_rx.borrow() {
+                                        break;
+                                    }
+                                }
+                                _ = tokio::time::sleep(Duration::from_secs(5)) => {}
+                            }
+                        }
+                        None => break,
+                    }
+                }
+            }
+        }
+    });
+}
+
+fn spawn_warning_event_watcher(
+    client: Client,
+    notify_tx: mpsc::Sender<()>,
+    mut shutdown_rx: watch::Receiver<bool>,
+) {
+    tokio::spawn(async move {
+        let api: Api<Event> = Api::all(client);
+        let config = WatcherConfig::default().fields("type=Warning");
+        let mut stream = Box::pin(watcher(api, config));
+        loop {
+            tokio::select! {
+                res = shutdown_rx.changed() => {
+                    if res.is_err() || *shutdown_rx.borrow() {
+                        break;
+                    }
+                }
+                item = stream.next() => {
+                    match item {
+                        Some(Ok(WatcherEvent::Apply(ev))) => {
+                            if ev.type_.as_deref() == Some("Warning") {
+                                let _ = notify_tx.try_send(());
+                            }
+                        }
+                        Some(Ok(WatcherEvent::InitDone)) => {
+                            let _ = notify_tx.try_send(());
+                        }
+                        Some(Ok(_)) => {}
+                        Some(Err(err)) => {
+                            debug!(resource = "Event", error = %err, "Warning event watcher error (retrying)");
+                            tokio::select! {
+                                res = shutdown_rx.changed() => {
+                                    if res.is_err() || *shutdown_rx.borrow() {
+                                        break;
+                                    }
+                                }
+                                _ = tokio::time::sleep(Duration::from_secs(5)) => {}
+                            }
+                        }
+                        None => break,
+                    }
+                }
+            }
+        }
+    });
+}
+
+fn spawn_system_monitor_watcher(
+    client: Client,
+    notify_tx: mpsc::Sender<()>,
+    mut shutdown_rx: watch::Receiver<bool>,
+) {
+    tokio::spawn(async move {
+        let api: Api<SystemMonitor> = Api::all(client);
+        let mut stream = Box::pin(watcher(api, WatcherConfig::default()));
+        let mut generations: HashMap<String, Option<i64>> = HashMap::new();
+        loop {
+            tokio::select! {
+                res = shutdown_rx.changed() => {
+                    if res.is_err() || *shutdown_rx.borrow() {
+                        break;
+                    }
+                }
+                item = stream.next() => {
+                    match item {
+                        Some(Ok(event)) => {
+                            if track_monitor_generation(&mut generations, &event) {
+                                let _ = notify_tx.try_send(());
+                            }
+                        }
+                        Some(Err(err)) => {
+                            debug!(resource = "SystemMonitor", error = %err, "SystemMonitor watcher error (retrying)");
+                            tokio::select! {
+                                res = shutdown_rx.changed() => {
+                                    if res.is_err() || *shutdown_rx.borrow() {
+                                        break;
+                                    }
+                                }
+                                _ = tokio::time::sleep(Duration::from_secs(5)) => {}
+                            }
+                        }
+                        None => break,
+                    }
                 }
             }
         }
@@ -393,7 +731,14 @@ async fn reconcile_system_errors(
             .clone()
             .unwrap_or_else(|| default_namespace.to_string());
         let key = (target_ns.clone(), err.id.clone());
-        desired_keys.insert(key);
+        desired_keys.insert(key.clone());
+
+        let desired_spec = err.to_crd_spec();
+        if let Some(existing_cr) = existing_map.get(&key) {
+            if !system_error_spec_changed(&existing_cr.spec, &desired_spec) {
+                continue;
+            }
+        }
 
         let mut labels = BTreeMap::new();
         labels.insert(
@@ -408,16 +753,35 @@ async fn reconcile_system_errors(
                 labels: Some(labels),
                 ..Default::default()
             },
-            spec: err.to_crd_spec(),
+            spec: desired_spec,
         };
 
         let ns_api: Api<SystemError> = Api::namespaced(client.clone(), &target_ns);
         let pp = PatchParams::apply(FIELD_MANAGER).force();
-        if let Err(e) = ns_api.patch(&err.id, &pp, &Patch::Apply(&cr)).await {
-            metrics
-                .reconciliation_errors_total
-                .fetch_add(1, Ordering::Relaxed);
-            warn!(audit = "cr_apply_failed", kind = "SystemError", name = %err.id, namespace = %target_ns, error = %e);
+        match tokio::time::timeout(
+            DEFAULT_K8S_REQUEST_TIMEOUT,
+            ns_api.patch(&err.id, &pp, &Patch::Apply(&cr)),
+        )
+        .await
+        {
+            Ok(Ok(_)) => {}
+            Ok(Err(kube::Error::Api(resp)))
+                if resp.code == 403 && resp.message.contains("being terminated") =>
+            {
+                debug!(kind = "SystemError", name = %err.id, namespace = %target_ns, "Namespace is terminating; skipping SystemError apply");
+            }
+            Ok(Err(e)) => {
+                metrics
+                    .reconciliation_errors_total
+                    .fetch_add(1, Ordering::Relaxed);
+                warn!(audit = "cr_apply_failed", kind = "SystemError", name = %err.id, namespace = %target_ns, error = %e);
+            }
+            Err(_) => {
+                metrics
+                    .reconciliation_errors_total
+                    .fetch_add(1, Ordering::Relaxed);
+                warn!(audit = "cr_apply_timeout", kind = "SystemError", name = %err.id, namespace = %target_ns, "Timed out applying SystemError CR");
+            }
         }
     }
 
@@ -434,13 +798,28 @@ async fn reconcile_system_errors(
             }
             let (ns, name) = key;
             let ns_api: Api<SystemError> = Api::namespaced(client.clone(), &ns);
-            if let Err(e) = ns_api.delete(&name, &DeleteParams::default()).await {
-                metrics
-                    .reconciliation_errors_total
-                    .fetch_add(1, Ordering::Relaxed);
-                warn!(audit = "cr_delete_failed", kind = "SystemError", %name, namespace = %ns, error = %e);
-            } else {
-                info!(audit = "cr_deleted", kind = "SystemError", %name, namespace = %ns, "Deleted resolved SystemError CR");
+            match tokio::time::timeout(
+                DEFAULT_K8S_REQUEST_TIMEOUT,
+                ns_api.delete(&name, &DeleteParams::default()),
+            )
+            .await
+            {
+                Ok(Ok(_)) => {
+                    info!(audit = "cr_deleted", kind = "SystemError", %name, namespace = %ns, "Deleted resolved SystemError CR");
+                }
+                Ok(Err(kube::Error::Api(resp))) if resp.code == 404 => {}
+                Ok(Err(e)) => {
+                    metrics
+                        .reconciliation_errors_total
+                        .fetch_add(1, Ordering::Relaxed);
+                    warn!(audit = "cr_delete_failed", kind = "SystemError", %name, namespace = %ns, error = %e);
+                }
+                Err(_) => {
+                    metrics
+                        .reconciliation_errors_total
+                        .fetch_add(1, Ordering::Relaxed);
+                    warn!(audit = "cr_delete_timeout", kind = "SystemError", %name, namespace = %ns, "Timed out deleting SystemError CR");
+                }
             }
         }
     }
@@ -485,7 +864,14 @@ async fn reconcile_incidents(
             .clone()
             .unwrap_or_else(|| default_namespace.to_string());
         let key = (target_ns.clone(), inc.id.clone());
-        desired_keys.insert(key);
+        desired_keys.insert(key.clone());
+
+        let desired_spec = inc.to_crd_spec();
+        if let Some(existing_cr) = existing_map.get(&key) {
+            if !incident_spec_changed(&existing_cr.spec, &desired_spec) {
+                continue;
+            }
+        }
 
         let mut labels = BTreeMap::new();
         labels.insert(
@@ -500,16 +886,35 @@ async fn reconcile_incidents(
                 labels: Some(labels),
                 ..Default::default()
             },
-            spec: inc.to_crd_spec(),
+            spec: desired_spec,
         };
 
         let ns_api: Api<Incident> = Api::namespaced(client.clone(), &target_ns);
         let pp = PatchParams::apply(FIELD_MANAGER).force();
-        if let Err(e) = ns_api.patch(&inc.id, &pp, &Patch::Apply(&cr)).await {
-            metrics
-                .reconciliation_errors_total
-                .fetch_add(1, Ordering::Relaxed);
-            warn!(audit = "cr_apply_failed", kind = "Incident", name = %inc.id, namespace = %target_ns, error = %e);
+        match tokio::time::timeout(
+            DEFAULT_K8S_REQUEST_TIMEOUT,
+            ns_api.patch(&inc.id, &pp, &Patch::Apply(&cr)),
+        )
+        .await
+        {
+            Ok(Ok(_)) => {}
+            Ok(Err(kube::Error::Api(resp)))
+                if resp.code == 403 && resp.message.contains("being terminated") =>
+            {
+                debug!(kind = "Incident", name = %inc.id, namespace = %target_ns, "Namespace is terminating; skipping Incident apply");
+            }
+            Ok(Err(e)) => {
+                metrics
+                    .reconciliation_errors_total
+                    .fetch_add(1, Ordering::Relaxed);
+                warn!(audit = "cr_apply_failed", kind = "Incident", name = %inc.id, namespace = %target_ns, error = %e);
+            }
+            Err(_) => {
+                metrics
+                    .reconciliation_errors_total
+                    .fetch_add(1, Ordering::Relaxed);
+                warn!(audit = "cr_apply_timeout", kind = "Incident", name = %inc.id, namespace = %target_ns, "Timed out applying Incident CR");
+            }
         }
     }
 
@@ -521,13 +926,28 @@ async fn reconcile_incidents(
         if !desired_keys.contains(&key) {
             let (ns, name) = key;
             let ns_api: Api<Incident> = Api::namespaced(client.clone(), &ns);
-            if let Err(e) = ns_api.delete(&name, &DeleteParams::default()).await {
-                metrics
-                    .reconciliation_errors_total
-                    .fetch_add(1, Ordering::Relaxed);
-                warn!(audit = "cr_delete_failed", kind = "Incident", %name, namespace = %ns, error = %e);
-            } else {
-                info!(audit = "cr_deleted", kind = "Incident", %name, namespace = %ns, "Deleted resolved Incident CR");
+            match tokio::time::timeout(
+                DEFAULT_K8S_REQUEST_TIMEOUT,
+                ns_api.delete(&name, &DeleteParams::default()),
+            )
+            .await
+            {
+                Ok(Ok(_)) => {
+                    info!(audit = "cr_deleted", kind = "Incident", %name, namespace = %ns, "Deleted resolved Incident CR");
+                }
+                Ok(Err(kube::Error::Api(resp))) if resp.code == 404 => {}
+                Ok(Err(e)) => {
+                    metrics
+                        .reconciliation_errors_total
+                        .fetch_add(1, Ordering::Relaxed);
+                    warn!(audit = "cr_delete_failed", kind = "Incident", %name, namespace = %ns, error = %e);
+                }
+                Err(_) => {
+                    metrics
+                        .reconciliation_errors_total
+                        .fetch_add(1, Ordering::Relaxed);
+                    warn!(audit = "cr_delete_timeout", kind = "Incident", %name, namespace = %ns, "Timed out deleting Incident CR");
+                }
             }
         }
     }
@@ -547,10 +967,24 @@ async fn reconcile_monitor_status(
     let api: Api<SystemMonitor> = Api::namespaced(client.clone(), &ns);
     let patch = json!({ "status": status });
     let pp = PatchParams::default();
-    if let Err(err) = api.patch_status(&name, &pp, &Patch::Merge(&patch)).await {
-        metrics
-            .reconciliation_errors_total
-            .fetch_add(1, Ordering::Relaxed);
-        warn!(%name, namespace = %ns, error = %err, "Failed to update SystemMonitor status");
+    match tokio::time::timeout(
+        DEFAULT_K8S_REQUEST_TIMEOUT,
+        api.patch_status(&name, &pp, &Patch::Merge(&patch)),
+    )
+    .await
+    {
+        Ok(Ok(_)) => {}
+        Ok(Err(err)) => {
+            metrics
+                .reconciliation_errors_total
+                .fetch_add(1, Ordering::Relaxed);
+            warn!(%name, namespace = %ns, error = %err, "Failed to update SystemMonitor status");
+        }
+        Err(_) => {
+            metrics
+                .reconciliation_errors_total
+                .fetch_add(1, Ordering::Relaxed);
+            warn!(%name, namespace = %ns, "Timed out updating SystemMonitor status");
+        }
     }
 }

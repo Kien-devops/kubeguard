@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::{collections::HashMap, sync::atomic::Ordering};
 
 use k8s_openapi::api::core::v1::Node;
 use kube::{
@@ -13,6 +13,7 @@ use crate::{
     collectors::events::{lookup_events, EventKey},
     crd::{ErrorComponent, ErrorEvent, ErrorSeverity, EvidenceRef, ResourceHealthCount},
     k8s::{retry_k8s, DEFAULT_K8S_REQUEST_TIMEOUT},
+    metrics::MetricsRegistry,
     models::{compute_fingerprint, make_error_id, ErrorRecord, NodeSummary},
 };
 
@@ -20,6 +21,7 @@ use crate::{
 /// Returns `(metrics_map, metrics_available)`.
 pub async fn fetch_node_metrics(
     client: &Client,
+    metrics: &MetricsRegistry,
 ) -> (HashMap<String, (Option<String>, Option<String>)>, bool) {
     let mut map = HashMap::new();
     let gvk = GroupVersionKind::gvk("metrics.k8s.io", "v1beta1", "NodeMetrics");
@@ -27,6 +29,9 @@ pub async fn fetch_node_metrics(
     let api: Api<DynamicObject> = Api::all_with(client.clone(), &ar);
 
     let lp = ListParams::default();
+    metrics
+        .k8s_api_requests_total
+        .fetch_add(1, Ordering::Relaxed);
     match retry_k8s("list_node_metrics", DEFAULT_K8S_REQUEST_TIMEOUT, 0, || {
         api.list(&lp)
     })
