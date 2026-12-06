@@ -22,9 +22,10 @@ Generated: 2026-12-06
 ## 3. Container & Cluster Tests (Live EC2 E2E)
 
 - **Status:** **PASSED** on AWS EC2 (`<EC2_INSTANCE_ID>`, `t3.small`, `ap-southeast-2`, k3s `v1.37.3+k3s1`).
-- **Commit / Image:** `b03806f96b34a11405cdeca13afcbabea87790df` / `ghcr.io/kien-devops/kubeguard:sha-b03806f` (`sha256:250fc9bb634afa841a430d6a3d6a421a1fdc920bf431337c15595c69785816ed`).
-- **API & Metrics:** `/healthz`, `/readyz`, `/api/status`, `/api/errors`, `/api/incidents`, `/api/incidents/:id`, `/api/topology`, `/api/timeline`, `/api/policies`, `/api/resources`, `/api/remediations`, `/metrics`, and SSE `/api/events/stream` all verified `HTTP 200`.
-- **Fault Injection & RCA:** `scripts/test-faults.sh` + `Deployment/unavailable-deploy` produced 11 `SystemError` findings (11/11 unique fingerprints) and 7 `Incident` CRs with RCA confidence `88`–`95`.
-- **Lifecycle Cleanup:** `scripts/test-faults.sh --cleanup` resolved all test findings (`activeErrors.total: 0`, `activeIncidents: 0`).
-- **UI Static Assets:** `GET /`, `/assets/index-dP2tbdMK.js`, and `/assets/index-ksTZb839.css` returned `HTTP 200` (headless browser automation not run).
+- **Commit / Image:** `743d488f84b529c2197a90363f9ec7e6d1ce6406` / `ghcr.io/kien-devops/kubeguard:sha-743d488` (`sha256:e84ead975f8fa3c44974c28ac657e4f13b85946213cab7ee0ea8de6d845fe3ac`).
+- **API, Headers, Caching & Metrics:** `/healthz`, `/readyz`, `/api/status`, `/api/errors`, `/api/incidents`, `/api/incidents/:id`, `/api/topology`, `/api/timeline`, `/api/policies`, `/api/resources`, `/api/remediations`, `/metrics`, and SSE `/api/events/stream` all verified `HTTP 200`; security headers (`nosniff`, `DENY`, `same-origin`), `Cache-Control` (`no-cache` vs `immutable`), `EndpointSlice` collection, and `kubeguard_reconciliation_errors_total 0` verified.
+- **Remediation Validation:** Verified `400` on blank `reason` / missing `replicas`, `201` on valid request, `403` when policy disabled, `200` on rejection, and `409 Conflict` on repeat decision.
+- **Fault Injection & RCA:** `scripts/test-faults.sh` + `Deployment/unavailable-deploy` + `Ingress/broken-default-ing` (`defaultBackend`) + `Deployment/pvc-owner-deploy` (`owned-stuck-pvc`) produced 15 `SystemError` findings (15/15 unique fingerprints) and 9 `Incident` CRs with RCA confidence `88`–`95` (including 3-finding PVC owner grouping).
+- **Lifecycle Cleanup & Graceful Shutdown:** Deleting `kubeguard-test` resolved all test findings (`activeErrors.total: 0`, `activeIncidents: 0`); `rollout restart` verified immediate leader lease release on SIGTERM and clean handover.
+- **UI Static Assets:** `GET /`, `/assets/index-CfBmuoXZ.js`, and `/assets/index-ksTZb839.css` returned `HTTP 200` (headless browser automation not run).
 - See [docs/ec2-test-report.md](../docs/ec2-test-report.md) for full details.
