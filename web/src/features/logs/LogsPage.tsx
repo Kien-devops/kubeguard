@@ -1,4 +1,5 @@
 import { useEffect, useMemo, useRef, useState } from 'react'
+import { useSearchParams } from 'react-router-dom'
 import { useQuery } from '@tanstack/react-query'
 import { Copy, Download, Pause, Play, Radio } from 'lucide-react'
 import { fetchPodLogs, withAuthUrl } from '../../api/client'
@@ -9,16 +10,36 @@ import { copyTextSafely, downloadFile } from '../../utils/export'
 
 export function LogsPage({ snapshot }: { snapshot: MonitorSnapshot }) {
   const { pushToast } = useToast()
-  const [selectedPodKey, setSelectedPodKey] = useState<string>('')
-  const [container, setContainer] = useState<string>('')
-  const [previous, setPrevious] = useState(false)
+  const [searchParams, setSearchParams] = useSearchParams()
+  const paramNs = searchParams.get('ns')
+  const paramPod = searchParams.get('pod')
+  const paramContainer = searchParams.get('container')
+  const paramPrevious = searchParams.get('previous') === '1' || searchParams.get('previous') === 'true'
+  const paramFollow = searchParams.get('follow') === '1' || searchParams.get('follow') === 'true'
+
+  const [selectedPodKey, setSelectedPodKey] = useState<string>(() =>
+    paramNs && paramPod ? `${paramNs}/${paramPod}` : '',
+  )
+  const [container, setContainer] = useState<string>(() => paramContainer ?? '')
+  const [previous, setPrevious] = useState(paramPrevious)
   const [tail, setTail] = useState(200)
-  const [liveFollow, setLiveFollow] = useState(false)
+  const [liveFollow, setLiveFollow] = useState(paramFollow && !paramPrevious)
   const [paused, setPaused] = useState(false)
   const [highlightPattern, setHighlightPattern] = useState('ERROR|WARN|panic|Fatal')
   const [streamLines, setStreamLines] = useState<string[]>([])
   const [streamError, setStreamError] = useState<string | null>(null)
   const logContainerRef = useRef<HTMLDivElement>(null)
+
+  // Sync deep-link query params when navigating from Topology / Workloads / Incidents
+  useEffect(() => {
+    if (paramNs && paramPod) {
+      const key = `${paramNs}/${paramPod}`
+      setSelectedPodKey(key)
+      if (paramContainer) setContainer(paramContainer)
+      setPrevious(paramPrevious)
+      setLiveFollow(paramFollow && !paramPrevious)
+    }
+  }, [paramNs, paramPod, paramContainer, paramPrevious, paramFollow])
 
   const selectedPod = snapshot.pods.find((p) => `${p.namespace}/${p.name}` === selectedPodKey)
 
@@ -28,6 +49,18 @@ export function LogsPage({ snapshot }: { snapshot: MonitorSnapshot }) {
       setSelectedPodKey(`${firstUnhealthy.namespace}/${firstUnhealthy.name}`)
     }
   }, [snapshot.pods, selectedPodKey])
+
+  const handlePodChange = (key: string) => {
+    setSelectedPodKey(key)
+    const [ns, pod] = key.split('/')
+    if (ns && pod) {
+      const next = new URLSearchParams(searchParams)
+      next.set('ns', ns)
+      next.set('pod', pod)
+      next.delete('container')
+      setSearchParams(next, { replace: true })
+    }
+  }
 
   useEffect(() => {
     if (selectedPod) {
@@ -157,7 +190,7 @@ export function LogsPage({ snapshot }: { snapshot: MonitorSnapshot }) {
       <div className="flex flex-wrap items-center gap-2">
         <select
           value={selectedPodKey}
-          onChange={(e) => setSelectedPodKey(e.target.value)}
+          onChange={(e) => handlePodChange(e.target.value)}
           className="px-2.5 py-1.5 rounded border border-zinc-300 dark:border-zinc-700 bg-white dark:bg-zinc-900 text-xs font-mono max-w-xs"
         >
           {snapshot.pods.map((p) => (

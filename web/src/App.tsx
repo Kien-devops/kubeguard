@@ -18,6 +18,7 @@ import { SettingsPage } from './features/settings/SettingsPage'
 import { ChangesPage } from './features/timeline/ChangesPage'
 import { TopologyPage } from './features/topology/TopologyPage'
 import { useClusterStream } from './hooks/useClusterStream'
+import { NamespaceProvider } from './hooks/useNamespace'
 import { useTheme } from './hooks/useTheme'
 
 const queryClient = new QueryClient({
@@ -40,13 +41,14 @@ function ConsoleRoutes() {
   } = useClusterStream()
 
   return (
-    <AppShell
-      health={health}
-      snapshot={snapshot}
-      sseConnected={sseConnected}
-      theme={theme}
-      onToggleTheme={toggleTheme}
-    >
+    <NamespaceProvider snapshot={snapshot}>
+      <AppShell
+        health={health}
+        snapshot={snapshot}
+        sseConnected={sseConnected}
+        theme={theme}
+        onToggleTheme={toggleTheme}
+      >
       <Routes>
         <Route
           path="/"
@@ -106,7 +108,8 @@ function ConsoleRoutes() {
           }
         />
       </Routes>
-    </AppShell>
+      </AppShell>
+    </NamespaceProvider>
   )
 }
 
