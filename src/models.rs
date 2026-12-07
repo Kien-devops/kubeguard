@@ -417,8 +417,37 @@ pub struct RemediationRecord {
     pub audit_log: Vec<String>,
 }
 
+/// Category of a cluster hygiene / best-practice finding.
+#[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
+pub enum HygieneCategory {
+    Orphaned,
+    BestPractice,
+    Security,
+}
+
+/// Non-fatal cluster hygiene, orphaned resource, or best-practice finding.
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct HygieneFinding {
+    pub id: String,
+    pub category: HygieneCategory,
+    pub severity: ErrorSeverity,
+    pub resource_kind: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub namespace: Option<String>,
+    pub resource_name: String,
+    pub issue: String,
+    pub recommendation: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub suggested_command: Option<String>,
+}
+
+fn default_health_score() -> i32 {
+    100
+}
+
 /// Full cluster snapshot produced by each reconciliation cycle.
-#[derive(Clone, Debug, Default, Deserialize, Serialize)]
+#[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct MonitorSnapshot {
     pub status: SystemMonitorStatus,
@@ -436,6 +465,10 @@ pub struct MonitorSnapshot {
     pub services: Vec<ServiceSummary>,
     pub ingresses: Vec<IngressSummary>,
     pub pvcs: Vec<PvcSummary>,
+    #[serde(default)]
+    pub hygiene: Vec<HygieneFinding>,
+    #[serde(default = "default_health_score")]
+    pub health_score: i32,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub active_monitor: Option<ActiveMonitorInfo>,
     #[serde(default)]
@@ -444,4 +477,28 @@ pub struct MonitorSnapshot {
     pub stale: bool,
     #[serde(default)]
     pub metrics_available: bool,
+}
+
+impl Default for MonitorSnapshot {
+    fn default() -> Self {
+        Self {
+            status: SystemMonitorStatus::default(),
+            errors: Vec::new(),
+            incidents: Vec::new(),
+            topology: TopologyGraph::default(),
+            timeline: Vec::new(),
+            nodes: Vec::new(),
+            pods: Vec::new(),
+            workloads: Vec::new(),
+            services: Vec::new(),
+            ingresses: Vec::new(),
+            pvcs: Vec::new(),
+            hygiene: Vec::new(),
+            health_score: 100,
+            active_monitor: None,
+            collection_health: Vec::new(),
+            stale: false,
+            metrics_available: false,
+        }
+    }
 }

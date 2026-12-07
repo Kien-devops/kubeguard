@@ -1,4 +1,5 @@
 pub mod events;
+pub mod hygiene;
 pub mod logs;
 pub mod network;
 pub mod nodes;
@@ -20,7 +21,7 @@ use chrono::Utc;
 use k8s_openapi::api::{
     apps::v1::{DaemonSet, Deployment, ReplicaSet, StatefulSet},
     batch::v1::Job,
-    core::v1::{Endpoints, Event, Node, PersistentVolumeClaim, Pod, Service},
+    core::v1::{ConfigMap, Endpoints, Event, Node, PersistentVolumeClaim, Pod, Service},
     discovery::v1::EndpointSlice,
     networking::v1::Ingress,
 };
@@ -30,6 +31,7 @@ use tracing::warn;
 use crate::{
     collectors::{
         events::build_event_index,
+        hygiene::{collect_hygiene, HygieneInputs},
         logs::execute_log_tasks,
         network::{collect_network, NetworkInputs},
         nodes::{collect_nodes, fetch_node_metrics},
@@ -127,6 +129,7 @@ pub async fn collect_snapshot_with_status(
         endpoint_slices_res,
         ingresses_res,
         pvcs_res,
+        configmaps_res,
     ) = tokio::join!(
         fetch_list::<Event>(client, "Event", metrics),
         fetch_node_metrics(client, metrics),
@@ -141,6 +144,7 @@ pub async fn collect_snapshot_with_status(
         fetch_list::<EndpointSlice>(client, "EndpointSlice", metrics),
         fetch_list::<Ingress>(client, "Ingress", metrics),
         fetch_list::<PersistentVolumeClaim>(client, "PersistentVolumeClaim", metrics),
+        fetch_list::<ConfigMap>(client, "ConfigMap", metrics),
     );
 
     let events_list = unwrap_or_record(
@@ -233,6 +237,26 @@ pub async fn collect_snapshot_with_status(
         &mut failed_kinds,
         &mut collection_health,
     );
+    let configmaps = match configmaps_res {
+        Ok(items) => {
+            collection_health.push(KindCollectionStatus {
+                kind: "ConfigMap".to_string(),
+                ok: true,
+                count: items.len(),
+                error: None,
+            });
+            items
+        }
+        Err(err) => {
+            collection_health.push(KindCollectionStatus {
+                kind: "ConfigMap".to_string(),
+                ok: false,
+                count: 0,
+                error: Some(err),
+            });
+            Vec::new()
+        }
+    };
 
     let mut errors: Vec<ErrorRecord> = Vec::new();
 
@@ -291,6 +315,17 @@ pub async fn collect_snapshot_with_status(
     let (pvc_summaries, pvcs_health) =
         collect_storage(&pvcs, &spec.namespaces, &event_index, &now, &mut errors);
 
+    let hygiene = collect_hygiene(
+        HygieneInputs {
+            pods: &all_pods,
+            pvcs: &pvcs,
+            services: &services,
+            configmaps: &configmaps,
+            jobs: &jobs,
+        },
+        &spec.namespaces,
+    );
+
     let critical_count = errors
         .iter()
         .filter(|e| e.severity == ErrorSeverity::Critical)
@@ -336,6 +371,8 @@ pub async fn collect_snapshot_with_status(
             services: service_summaries,
             ingresses: ingress_summaries,
             pvcs: pvc_summaries,
+            hygiene,
+            health_score: 100,
             active_monitor: None,
             collection_health,
             stale,

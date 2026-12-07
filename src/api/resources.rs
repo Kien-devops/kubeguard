@@ -74,3 +74,11 @@ pub async fn api_topology(State(state): State<AppState>) -> impl IntoResponse {
     let snap = state.snapshot.read().await;
     Json(snap.topology.clone())
 }
+
+pub async fn api_hygiene(State(state): State<AppState>) -> impl IntoResponse {
+    let snap = state.snapshot.read().await;
+    Json(serde_json::json!({
+        "healthScore": snap.health_score,
+        "findings": snap.hygiene,
+    }))
+}

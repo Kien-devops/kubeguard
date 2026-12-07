@@ -8,14 +8,16 @@ pub mod status;
 use std::sync::Arc;
 
 use axum::{
+    extract::{Request, State},
     http::{header, HeaderValue, StatusCode, Uri},
-    middleware,
+    middleware::{self, Next},
     response::{IntoResponse, Response},
     routing::{get, post},
-    Router,
+    Json, Router,
 };
 use rust_embed::RustEmbed;
 use tokio::sync::{broadcast, mpsc, watch, RwLock};
+use tower_http::compression::CompressionLayer;
 
 use crate::{
     k8s::ClusterConnectionInfo,
@@ -36,6 +38,7 @@ pub struct AppState {
     pub cluster_info: Arc<RwLock<Option<ClusterConnectionInfo>>>,
     pub last_k8s_error: Arc<RwLock<Option<String>>>,
     pub snapshot: Arc<RwLock<Arc<MonitorSnapshot>>>,
+    pub snapshot_json: Arc<RwLock<(Arc<MonitorSnapshot>, Arc<String>)>>,
     pub updates_tx: broadcast::Sender<Arc<MonitorSnapshot>>,
     pub metrics: MetricsRegistry,
     pub rescan_tx: Arc<RwLock<Option<mpsc::Sender<()>>>>,
@@ -43,12 +46,29 @@ pub struct AppState {
     pub remediations: Arc<RwLock<Vec<RemediationRecord>>>,
     pub shutdown_tx: watch::Sender<bool>,
     pub shutdown_rx: watch::Receiver<bool>,
+    pub default_namespace: String,
+    pub api_token: Option<String>,
 }
 
 fn remediation_enabled_from_env() -> bool {
     std::env::var("KUBEGUARD_REMEDIATION_ENABLED")
         .map(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "true" | "1" | "yes"))
         .unwrap_or(false)
+}
+
+fn api_token_from_env() -> Option<String> {
+    std::env::var("KUBEGUARD_API_TOKEN")
+        .ok()
+        .map(|v| v.trim().to_string())
+        .filter(|v| !v.is_empty())
+}
+
+fn default_namespace_from_env() -> String {
+    std::env::var("KUBEGUARD_NAMESPACE")
+        .ok()
+        .map(|v| v.trim().to_string())
+        .filter(|v| !v.is_empty())
+        .unwrap_or_else(|| "kubeguard-system".to_string())
 }
 
 impl AppState {
@@ -63,11 +83,15 @@ impl AppState {
             enabled: remediation_enabled_from_env(),
             ..RemediationPolicy::default()
         };
+        let initial_snap = Arc::new(MonitorSnapshot::default());
+        let initial_json =
+            Arc::new(serde_json::to_string(&*initial_snap).unwrap_or_else(|_| "{}".to_string()));
         Self {
             k8s_client: Arc::new(RwLock::new(k8s_client)),
             cluster_info: Arc::new(RwLock::new(cluster_info)),
             last_k8s_error: Arc::new(RwLock::new(last_k8s_error)),
-            snapshot: Arc::new(RwLock::new(Arc::new(MonitorSnapshot::default()))),
+            snapshot: Arc::new(RwLock::new(initial_snap.clone())),
+            snapshot_json: Arc::new(RwLock::new((initial_snap, initial_json))),
             updates_tx,
             metrics: MetricsRegistry::new(),
             rescan_tx: Arc::new(RwLock::new(None)),
@@ -75,7 +99,17 @@ impl AppState {
             remediations: Arc::new(RwLock::new(Vec::new())),
             shutdown_tx,
             shutdown_rx,
+            default_namespace: default_namespace_from_env(),
+            api_token: api_token_from_env(),
         }
+    }
+
+    /// Override the optional API token (primarily for testing).
+    pub fn with_api_token(mut self, token: Option<String>) -> Self {
+        self.api_token = token
+            .map(|t| t.trim().to_string())
+            .filter(|t| !t.is_empty());
+        self
     }
 }
 
@@ -107,6 +141,65 @@ async fn add_security_headers(mut res: Response) -> Response {
     res
 }
 
+fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for (x, y) in a.iter().zip(b.iter()) {
+        diff |= x ^ y;
+    }
+    diff == 0
+}
+
+fn extract_query_token(query: Option<&str>) -> Option<&str> {
+    let q = query?;
+    for pair in q.split('&') {
+        if let Some(val) = pair.strip_prefix("token=") {
+            if !val.is_empty() {
+                return Some(val);
+            }
+        }
+    }
+    None
+}
+
+async fn optional_auth_middleware(
+    State(state): State<AppState>,
+    req: Request,
+    next: Next,
+) -> Response {
+    let Some(expected) = state.api_token.as_deref() else {
+        return next.run(req).await;
+    };
+
+    let path = req.uri().path();
+    let protected = path == "/metrics" || path == "/api" || path.starts_with("/api/");
+    if !protected {
+        return next.run(req).await;
+    }
+
+    let bearer = req
+        .headers()
+        .get(header::AUTHORIZATION)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| {
+            v.strip_prefix("Bearer ")
+                .or_else(|| v.strip_prefix("bearer "))
+        })
+        .map(str::trim);
+
+    let provided = bearer.or_else(|| extract_query_token(req.uri().query()));
+    match provided {
+        Some(tok) if constant_time_eq(tok.as_bytes(), expected.as_bytes()) => next.run(req).await,
+        _ => (
+            StatusCode::UNAUTHORIZED,
+            Json(serde_json::json!({ "error": "Unauthorized: valid Bearer token required" })),
+        )
+            .into_response(),
+    }
+}
+
 /// Build the Axum HTTP router including APIs, Prometheus metrics, SSE stream, and embedded Web UI.
 pub fn build_router(state: AppState) -> Router {
     Router::new()
@@ -120,6 +213,10 @@ pub fn build_router(state: AppState) -> Router {
         .route("/api/incidents", get(errors::api_incidents))
         .route("/api/incidents/:id", get(errors::api_incident_detail))
         .route(
+            "/api/incidents/:id/explain",
+            post(errors::api_incident_explain),
+        )
+        .route(
             "/api/remediations",
             get(errors::api_list_remediations).post(errors::api_create_remediation),
         )
@@ -129,12 +226,22 @@ pub fn build_router(state: AppState) -> Router {
         )
         .route("/api/resources", get(resources::api_resources))
         .route("/api/topology", get(resources::api_topology))
+        .route("/api/hygiene", get(resources::api_hygiene))
         .route("/api/events/stream", get(events::api_events_stream))
         .route("/api/events", get(events::api_resource_events))
         .route("/api/timeline", get(events::api_timeline))
         .route("/api/pods/:namespace/:name/logs", get(logs::api_pod_logs))
+        .route(
+            "/api/pods/:namespace/:name/logs/stream",
+            get(logs::api_pod_logs_stream),
+        )
         .fallback(static_handler)
+        .layer(middleware::from_fn_with_state(
+            state.clone(),
+            optional_auth_middleware,
+        ))
         .layer(middleware::map_response(add_security_headers))
+        .layer(CompressionLayer::new())
         .with_state(state)
 }
 

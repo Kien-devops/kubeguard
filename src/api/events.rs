@@ -54,6 +54,7 @@ pub async fn api_events_stream(
 ) -> Sse<impl Stream<Item = Result<SseEvent, Infallible>>> {
     let rx = state.updates_tx.subscribe();
     let snapshot_arc = state.snapshot.clone();
+    let snapshot_json = state.snapshot_json.clone();
     let shutdown_rx = state.shutdown_rx.clone();
     state.metrics.sse_clients.fetch_add(1, Ordering::Relaxed);
     let guard = SseClientGuard {
@@ -61,16 +62,21 @@ pub async fn api_events_stream(
     };
 
     let stream = stream::unfold(
-        (true, snapshot_arc, rx, guard, shutdown_rx),
-        |(first, snap_arc, mut rx, guard, mut shutdown_rx)| async move {
+        (true, snapshot_arc, snapshot_json, rx, guard, shutdown_rx),
+        |(first, snap_arc, snap_json, mut rx, guard, mut shutdown_rx)| async move {
             if *shutdown_rx.borrow() {
                 return None;
             }
             if first {
-                let current = snap_arc.read().await.clone();
-                let data = serde_json::to_string(&*current).unwrap_or_else(|_| "{}".to_string());
+                let data = {
+                    let guard = snap_json.read().await;
+                    guard.1.as_ref().clone()
+                };
                 let event = SseEvent::default().event("snapshot").data(data);
-                return Some((Ok(event), (false, snap_arc, rx, guard, shutdown_rx)));
+                return Some((
+                    Ok(event),
+                    (false, snap_arc, snap_json, rx, guard, shutdown_rx),
+                ));
             }
 
             loop {
@@ -83,17 +89,34 @@ pub async fn api_events_stream(
                     recv_res = rx.recv() => {
                         match recv_res {
                             Ok(next_snap) => {
-                                let data =
-                                    serde_json::to_string(&*next_snap).unwrap_or_else(|_| "{}".to_string());
+                                let cached = {
+                                    let guard = snap_json.read().await;
+                                    if std::sync::Arc::ptr_eq(&guard.0, &next_snap) {
+                                        Some(guard.1.as_ref().clone())
+                                    } else {
+                                        None
+                                    }
+                                };
+                                let data = cached.unwrap_or_else(|| {
+                                    serde_json::to_string(&*next_snap)
+                                        .unwrap_or_else(|_| "{}".to_string())
+                                });
                                 let event = SseEvent::default().event("snapshot").data(data);
-                                return Some((Ok(event), (false, snap_arc, rx, guard, shutdown_rx)));
+                                return Some((
+                                    Ok(event),
+                                    (false, snap_arc, snap_json, rx, guard, shutdown_rx),
+                                ));
                             }
                             Err(broadcast::error::RecvError::Lagged(_)) => {
-                                let current = snap_arc.read().await.clone();
-                                let data =
-                                    serde_json::to_string(&*current).unwrap_or_else(|_| "{}".to_string());
-                                let event = SseEvent::default().event("snapshot").data(data);
-                                return Some((Ok(event), (false, snap_arc, rx, guard, shutdown_rx)));
+                                let cached = {
+                                    let guard = snap_json.read().await;
+                                    guard.1.as_ref().clone()
+                                };
+                                let event = SseEvent::default().event("snapshot").data(cached);
+                                return Some((
+                                    Ok(event),
+                                    (false, snap_arc, snap_json, rx, guard, shutdown_rx),
+                                ));
                             }
                             Err(broadcast::error::RecvError::Closed) => return None,
                         }

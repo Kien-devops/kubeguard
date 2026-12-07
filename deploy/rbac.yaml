@@ -23,6 +23,7 @@ rules:
       - services
       - endpoints
       - persistentvolumeclaims
+      - configmaps
     verbs: ["get", "list", "watch"]
   # Workloads (Read-Only)
   - apiGroups: ["apps"]

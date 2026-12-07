@@ -1,0 +1,40 @@
+# Optional Opt-In Remediation RBAC for KubeGuard Personal Edition
+# Apply this ONLY if you set KUBEGUARD_REMEDIATION_ENABLED=true and want
+# approved RemediationRuns (RestartRollout, DeleteFailedPod, ScaleWorkload)
+# to execute directly against your cluster.
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: kubeguard-remediation-operator
+  labels:
+    app.kubernetes.io/name: kubeguard
+rules:
+  - apiGroups: ["apps"]
+    resources:
+      - deployments
+      - statefulsets
+      - daemonsets
+    verbs: ["get", "patch"]
+  - apiGroups: [""]
+    resources:
+      - pods
+    verbs: ["get", "delete"]
+  - apiGroups: ["kubeguard.io"]
+    resources:
+      - remediationruns
+    verbs: ["get", "list", "watch", "create", "update", "patch"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: kubeguard-remediation-operator
+  labels:
+    app.kubernetes.io/name: kubeguard
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: kubeguard-remediation-operator
+subjects:
+  - kind: ServiceAccount
+    name: kubeguard
+    namespace: kubeguard-system

@@ -1,0 +1,40 @@
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+
+resources:
+  - ../../install.yaml
+  - ../../rbac-remediation.yaml
+
+patches:
+  - target:
+      kind: Deployment
+      name: kubeguard
+      namespace: kubeguard-system
+    patch: |-
+      - op: add
+        path: /spec/template/spec/containers/0/env/-
+        value:
+          name: KUBEGUARD_REMEDIATION_ENABLED
+          value: "true"
+      # Optional: uncomment to protect /api/* and /metrics with a Bearer token
+      # - op: add
+      #   path: /spec/template/spec/containers/0/env/-
+      #   value:
+      #     name: KUBEGUARD_API_TOKEN
+      #     value: "change-me-to-a-strong-random-token"
+      # Optional: uncomment for Telegram / Discord / Slack / Webhook notifications
+      # - op: add
+      #   path: /spec/template/spec/containers/0/env/-
+      #   value:
+      #     name: KUBEGUARD_TELEGRAM_BOT_TOKEN
+      #     value: ""
+      # - op: add
+      #   path: /spec/template/spec/containers/0/env/-
+      #   value:
+      #     name: KUBEGUARD_TELEGRAM_CHAT_ID
+      #     value: ""
+      # - op: add
+      #   path: /spec/template/spec/containers/0/env/-
+      #   value:
+      #     name: KUBEGUARD_DISCORD_WEBHOOK_URL
+      #     value: ""

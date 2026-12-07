@@ -428,6 +428,85 @@ pub fn evaluate_causal_rules(group: &[&ErrorRecord], snapshot: &MonitorSnapshot)
         }
     }
 
+    // Rule 12: OOMKilled (Exit code 137 / Out of memory)
+    for f in group {
+        let events_text = f
+            .events
+            .iter()
+            .map(|e| format!("{} {}", e.reason, e.message))
+            .collect::<Vec<_>>()
+            .join(" ");
+        let log_text = f.log_snippet.as_deref().unwrap_or("");
+        let combined = format!("{} {} {}", f.symptom, events_text, log_text).to_ascii_lowercase();
+        if combined.contains("oomkilled")
+            || combined.contains("exit code 137")
+            || combined.contains("out of memory")
+        {
+            candidates.push(RootCauseCandidate {
+                rule_id: "pod-oom-killed".to_string(),
+                summary: format!(
+                    "Container OOMKilled (exit 137) on {}/{}",
+                    f.resource_kind, f.resource_name
+                ),
+                explanation: "The Linux kernel OOM killer terminated the container because it exceeded its memory limit (or node memory was exhausted).".to_string(),
+                confidence: 96,
+                evidence: vec![f.symptom.clone()],
+            });
+            push_unique(
+                &mut actions,
+                "Increase resources.limits.memory or profile application memory usage for leaks"
+                    .to_string(),
+            );
+            push_unique(
+                &mut alternatives,
+                "JVM/Node/Python heap limit not tuned to container cgroup memory limit".to_string(),
+            );
+        }
+
+        // Rule 13: CoreDNS / DNS Resolution Failure
+        if combined.contains("nxdomain")
+            || combined.contains("temporary failure in name resolution")
+            || combined.contains("could not resolve")
+            || combined.contains("i/o timeout") && combined.contains(":53")
+            || (f.resource_name.contains("coredns") && f.resource_kind == "Pod")
+        {
+            candidates.push(RootCauseCandidate {
+                rule_id: "coredns-dns-failure".to_string(),
+                summary: "Cluster DNS / CoreDNS resolution failure".to_string(),
+                explanation: "Workloads are failing DNS lookups or CoreDNS pods are unhealthy, breaking service discovery and external calls.".to_string(),
+                confidence: 90,
+                evidence: vec![f.symptom.clone()],
+            });
+            push_unique(
+                &mut actions,
+                "Check kube-system/coredns pods, kube-dns Endpoints, and /etc/resolv.conf ndots"
+                    .to_string(),
+            );
+        }
+
+        // Rule 14: Ephemeral Storage / Disk Pressure
+        if combined.contains("diskpressure")
+            || combined.contains("ephemeral-storage")
+            || combined.contains("no space left on device")
+        {
+            candidates.push(RootCauseCandidate {
+                rule_id: "ephemeral-storage-pressure".to_string(),
+                summary: format!(
+                    "Ephemeral storage or disk pressure affecting {}",
+                    f.resource_name
+                ),
+                explanation: "Container exceeded ephemeral-storage limits or the underlying node is out of disk space.".to_string(),
+                confidence: 92,
+                evidence: vec![f.symptom.clone()],
+            });
+            push_unique(
+                &mut actions,
+                "Prune unused container images/logs or increase resources.limits.ephemeral-storage"
+                    .to_string(),
+            );
+        }
+    }
+
     // Fallback candidate if no specific rule matched
     if candidates.is_empty() {
         if let Some(first) = group.first() {

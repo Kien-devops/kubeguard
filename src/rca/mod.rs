@@ -194,4 +194,5 @@ pub fn analyze_snapshot(
     snapshot.status.active_incidents = Some(incidents.len() as i32);
     snapshot.incidents = incidents;
     snapshot.timeline = all_timeline;
+    snapshot.health_score = crate::collectors::hygiene::compute_health_score(snapshot);
 }

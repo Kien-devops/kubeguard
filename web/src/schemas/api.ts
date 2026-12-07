@@ -226,6 +226,28 @@ export const KindCollectionStatusSchema = z.object({
   error: z.string().optional(),
 })
 
+export const HygieneCategorySchema = z.enum(['Orphaned', 'BestPractice', 'Security'])
+
+export const HygieneFindingSchema = z.object({
+  id: z.string(),
+  category: HygieneCategorySchema,
+  severity: ErrorSeveritySchema,
+  resourceKind: z.string(),
+  namespace: z.string().optional(),
+  resourceName: z.string(),
+  issue: z.string(),
+  recommendation: z.string(),
+  suggestedCommand: z.string().optional(),
+})
+
+export const NotificationChannelSummarySchema = z.object({
+  telegram: z.boolean().default(false),
+  discord: z.boolean().default(false),
+  slack: z.boolean().default(false),
+  webhook: z.boolean().default(false),
+  cooldownSeconds: z.number().default(900),
+})
+
 export const MonitorSnapshotSchema = z.object({
   status: SystemMonitorStatusSchema,
   errors: z.array(ErrorRecordSchema).default([]),
@@ -238,6 +260,8 @@ export const MonitorSnapshotSchema = z.object({
   services: z.array(ServiceSummarySchema).default([]),
   ingresses: z.array(IngressSummarySchema).default([]),
   pvcs: z.array(PvcSummarySchema).default([]),
+  hygiene: z.array(HygieneFindingSchema).default([]),
+  healthScore: z.number().default(100),
   activeMonitor: ActiveMonitorInfoSchema.optional(),
   collectionHealth: z.array(KindCollectionStatusSchema).default([]),
   stale: z.boolean().default(false),
@@ -314,4 +338,5 @@ export const RemediationRecordSchema = z.object({
 export const PoliciesResponseSchema = z.object({
   remediation: RemediationPolicySchema,
   activeMonitor: ActiveMonitorInfoSchema.optional(),
+  notifications: NotificationChannelSummarySchema.optional(),
 })

@@ -35,6 +35,7 @@ use crate::{
     lifecycle::FindingTracker,
     metrics::MetricsRegistry,
     models::{ActiveMonitorInfo, ErrorRecord, IncidentRecord, MonitorSnapshot},
+    notify::NotificationDispatcher,
     rca::analyze_snapshot,
     validation::{normalize_monitor_spec, validate_monitor_spec},
 };
@@ -125,6 +126,7 @@ pub fn spawn_monitor_loop(
     client: Client,
     default_namespace: String,
     snapshot: Arc<RwLock<Arc<MonitorSnapshot>>>,
+    snapshot_json: Arc<RwLock<(Arc<MonitorSnapshot>, Arc<String>)>>,
     updates_tx: broadcast::Sender<Arc<MonitorSnapshot>>,
     metrics: MetricsRegistry,
     mut shutdown_rx: watch::Receiver<bool>,
@@ -161,7 +163,36 @@ pub fn spawn_monitor_loop(
         let _ = manual_tx_init.try_send(());
         let mut scan_interval = Duration::from_secs(30);
         let mut tracker = FindingTracker::new();
+        let mut notifier = NotificationDispatcher::from_env();
         let mut last_scan_finished: Option<tokio::time::Instant> = None;
+
+        // Best-effort hydration of FindingTracker from existing SystemError CRs on startup
+        {
+            let se_api: Api<SystemError> = Api::all(client.clone());
+            let lp = ListParams::default()
+                .labels(&format!("{MANAGED_BY_LABEL_KEY}={MANAGED_BY_LABEL_VAL}"));
+            match retry_k8s(
+                "hydrate_system_errors",
+                DEFAULT_K8S_REQUEST_TIMEOUT,
+                1,
+                || se_api.list(&lp),
+            )
+            .await
+            {
+                Ok(list) => {
+                    tracker.hydrate_from_crds(&list.items);
+                    if !list.items.is_empty() {
+                        info!(
+                            count = list.items.len(),
+                            "Hydrated FindingTracker from existing SystemError CRs"
+                        );
+                    }
+                }
+                Err(err) => {
+                    debug!(error = %err, "Skipping FindingTracker CRD hydration on startup");
+                }
+            }
+        }
 
         loop {
             if *shutdown_rx.borrow() {
@@ -318,14 +349,24 @@ pub fn spawn_monitor_loop(
                     reconcile_monitor_status(&client, mon, &outcome.snapshot.status, &metrics)
                         .await;
                 }
+                notifier
+                    .notify_incidents(&outcome.snapshot.incidents, &outcome.snapshot.errors)
+                    .await;
             } else {
                 debug!("Standby replica or shutting down: skipping CRD write reconciliation");
             }
 
             let shared_snapshot = Arc::new(outcome.snapshot);
+            let serialized_json = Arc::new(
+                serde_json::to_string(&*shared_snapshot).unwrap_or_else(|_| "{}".to_string()),
+            );
             {
                 let mut guard = snapshot.write().await;
                 *guard = shared_snapshot.clone();
+            }
+            {
+                let mut json_guard = snapshot_json.write().await;
+                *json_guard = (shared_snapshot.clone(), serialized_json);
             }
             let _ = updates_tx.send(shared_snapshot);
             last_scan_finished = Some(tokio::time::Instant::now());

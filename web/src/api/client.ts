@@ -19,8 +19,43 @@ import type {
   ErrorEvent,
 } from '../types'
 
+const TOKEN_STORAGE_KEY = 'kubeguard_token'
+
+export function getApiToken(): string {
+  try {
+    return localStorage.getItem(TOKEN_STORAGE_KEY) ?? ''
+  } catch {
+    return ''
+  }
+}
+
+export function setApiToken(token: string): void {
+  try {
+    const trimmed = token.trim()
+    if (trimmed) {
+      localStorage.setItem(TOKEN_STORAGE_KEY, trimmed)
+    } else {
+      localStorage.removeItem(TOKEN_STORAGE_KEY)
+    }
+  } catch {
+    // ignore storage errors
+  }
+}
+
+export function withAuthUrl(url: string): string {
+  const tok = getApiToken()
+  if (!tok) return url
+  const sep = url.includes('?') ? '&' : '?'
+  return `${url}${sep}token=${encodeURIComponent(tok)}`
+}
+
 async function fetchJson<T>(url: string, schema: z.ZodType<T>, init?: RequestInit): Promise<T> {
-  const res = await fetch(url, init)
+  const headers = new Headers(init?.headers)
+  const tok = getApiToken()
+  if (tok && !headers.has('Authorization')) {
+    headers.set('Authorization', `Bearer ${tok}`)
+  }
+  const res = await fetch(url, { ...init, headers })
   if (!res.ok) {
     let detail = `HTTP ${res.status}`
     try {
@@ -43,6 +78,21 @@ export function fetchHealth(): Promise<HealthResponse> {
 
 export function fetchResources(): Promise<MonitorSnapshot> {
   return fetchJson('/api/resources', MonitorSnapshotSchema)
+}
+
+export const AiExplainResponseSchema = z.object({
+  provider: z.string(),
+  model: z.string(),
+  explanation: z.string(),
+  redactedCount: z.number(),
+})
+
+export type AiExplainResponse = z.infer<typeof AiExplainResponseSchema>
+
+export function explainIncident(id: string): Promise<AiExplainResponse> {
+  return fetchJson(`/api/incidents/${encodeURIComponent(id)}/explain`, AiExplainResponseSchema, {
+    method: 'POST',
+  })
 }
 
 export function fetchIncidentDetail(id: string): Promise<IncidentRecord> {

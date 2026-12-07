@@ -1,11 +1,15 @@
-use std::sync::atomic::Ordering;
+use std::{convert::Infallible, sync::atomic::Ordering, time::Duration};
 
 use axum::{
     extract::{Path, Query, State},
     http::StatusCode,
-    response::IntoResponse,
+    response::{
+        sse::{Event as SseEvent, KeepAlive, Sse},
+        IntoResponse,
+    },
     Json,
 };
+use futures::{AsyncBufReadExt, Stream, StreamExt};
 use k8s_openapi::api::core::v1::Pod;
 use kube::{api::LogParams, Api};
 use serde::{Deserialize, Serialize};
@@ -145,5 +149,116 @@ pub async fn api_pod_logs(
             )
                 .into_response()
         }
+    }
+}
+
+/// Live SSE log tailing endpoint (`follow=true`) for a Pod container.
+pub async fn api_pod_logs_stream(
+    State(state): State<AppState>,
+    Path((namespace, name)): Path<(String, String)>,
+    Query(query): Query<PodLogsQuery>,
+) -> impl IntoResponse {
+    if !is_valid_selector_value(&namespace) || !is_valid_selector_value(&name) {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "error": "Invalid namespace or pod name" })),
+        )
+            .into_response();
+    }
+    let container_name = query
+        .container
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string);
+    if let Some(c) = container_name.as_deref() {
+        if !is_valid_selector_value(c) {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(serde_json::json!({ "error": "Invalid container name" })),
+            )
+                .into_response();
+        }
+    }
+
+    let client = match state.k8s_client.read().await.clone() {
+        Some(c) => c,
+        None => {
+            return (
+                StatusCode::SERVICE_UNAVAILABLE,
+                Json(serde_json::json!({ "error": "Kubernetes client not connected" })),
+            )
+                .into_response()
+        }
+    };
+
+    let tail_lines = query.tail.unwrap_or(100).clamp(1, 2000);
+    let pods: Api<Pod> = Api::namespaced(client, &namespace);
+    let params = LogParams {
+        container: container_name,
+        follow: true,
+        tail_lines: Some(tail_lines),
+        ..Default::default()
+    };
+
+    state
+        .metrics
+        .k8s_api_requests_total
+        .fetch_add(1, Ordering::Relaxed);
+
+    match tokio::time::timeout(DEFAULT_K8S_REQUEST_TIMEOUT, pods.log_stream(&name, &params)).await {
+        Ok(Ok(reader)) => {
+            let lines = reader.lines();
+            let shutdown_rx = state.shutdown_rx.clone();
+            let stream: std::pin::Pin<Box<dyn Stream<Item = Result<SseEvent, Infallible>> + Send>> =
+                Box::pin(futures::stream::unfold(
+                    (lines, shutdown_rx),
+                    |(mut lines, mut shutdown_rx)| async move {
+                        if *shutdown_rx.borrow() {
+                            return None;
+                        }
+                        tokio::select! {
+                            changed = shutdown_rx.changed() => {
+                                if changed.is_err() || *shutdown_rx.borrow() {
+                                    return None;
+                                }
+                                None
+                            }
+                            next_line = lines.next() => {
+                                match next_line {
+                                    Some(Ok(line)) => {
+                                        let clean = strip_ansi(&line);
+                                        Some((Ok(SseEvent::default().event("log").data(clean)), (lines, shutdown_rx)))
+                                    }
+                                    Some(Err(err)) => {
+                                        let ev = SseEvent::default().event("log_error").data(err.to_string());
+                                        Some((Ok(ev), (lines, shutdown_rx)))
+                                    }
+                                    None => None,
+                                }
+                            }
+                        }
+                    },
+                ));
+            Sse::new(stream)
+                .keep_alive(KeepAlive::new().interval(Duration::from_secs(15)))
+                .into_response()
+        }
+        Ok(Err(err)) => {
+            state
+                .metrics
+                .k8s_api_errors_total
+                .fetch_add(1, Ordering::Relaxed);
+            (
+                StatusCode::BAD_GATEWAY,
+                Json(serde_json::json!({ "error": err.to_string() })),
+            )
+                .into_response()
+        }
+        Err(_) => (
+            StatusCode::GATEWAY_TIMEOUT,
+            Json(serde_json::json!({ "error": "Timed out opening pod log stream" })),
+        )
+            .into_response(),
     }
 }

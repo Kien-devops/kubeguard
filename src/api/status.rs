@@ -6,6 +6,7 @@ use crate::{
     crd::SystemMonitorStatus,
     k8s::ClusterConnectionInfo,
     models::{ActiveMonitorInfo, KindCollectionStatus, RemediationPolicy},
+    notify::{NotificationChannelSummary, NotificationConfig},
 };
 
 #[derive(Serialize)]
@@ -28,6 +29,7 @@ struct PoliciesApiResponse {
     remediation: RemediationPolicy,
     #[serde(skip_serializing_if = "Option::is_none")]
     active_monitor: Option<ActiveMonitorInfo>,
+    notifications: NotificationChannelSummary,
 }
 
 pub async fn api_status(State(state): State<AppState>) -> impl IntoResponse {
@@ -49,8 +51,10 @@ pub async fn api_status(State(state): State<AppState>) -> impl IntoResponse {
 pub async fn api_policies(State(state): State<AppState>) -> impl IntoResponse {
     let remediation = state.remediation_policy.read().await.clone();
     let active_monitor = state.snapshot.read().await.active_monitor.clone();
+    let notifications = NotificationConfig::from_env().summary();
     Json(PoliciesApiResponse {
         remediation,
         active_monitor,
+        notifications,
     })
 }

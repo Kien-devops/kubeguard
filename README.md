@@ -33,11 +33,16 @@ See [docs/architecture.md](docs/architecture.md), [docs/rca-engine.md](docs/rca-
 
 ## Key Features
 
-- **Deterministic RCA & Dependency Topology:** Correlates Workload → ReplicaSet → Pod → Node / PVC / ConfigMap / Secret (metadata-only) and Service / Ingress routes with 11 causal rules.
+- **Deterministic RCA & Dependency Topology:** Correlates Workload → ReplicaSet → Pod → Node / PVC / ConfigMap / Secret (metadata-only) and Service / Ingress routes with 14 causal rules (including OOMKilled, CoreDNS, and Ephemeral Storage pressure).
+- **Cluster Hygiene & Health Score:** Scans orphaned PVCs, Services, ConfigMaps, stale Jobs, missing resource limits, `:latest` tags, and privileged containers, scoring cluster health 0–100 (`/api/hygiene` & Hygiene UI).
+- **Enriched Notifications:** Optional Telegram, Discord, Slack, and generic Webhook alerts with cooldown deduplication and recovery notifications (`KUBEGUARD_TELEGRAM_*`, `KUBEGUARD_DISCORD_WEBHOOK_URL`, `KUBEGUARD_SLACK_WEBHOOK_URL`).
+- **Live Log Streaming & Interactive Topology:** SSE pod log tailing (`/api/pods/:ns/:name/logs/stream`), interactive SVG blast-radius topology, `Cmd+K` command palette, and 1-click `kubectl` command copy.
+- **On-Demand AI Explain & Built-in MCP Server:** Optional BYOK/Ollama RCA explanation (`POST /api/incidents/:id/explain` with secret/IP redaction) and read-only stdio MCP server (`kubeguard mcp`).
+- **Opt-In Safe Remediation & Optional Bearer Auth:** Read-only by default (`deploy/rbac.yaml`); apply `deploy/overlays/personal` + `KUBEGUARD_REMEDIATION_ENABLED=true` for real rollout restarts/pod cleanup/scaling, and set `KUBEGUARD_API_TOKEN` when exposing publicly.
 - **All-Container & `--previous` Log Scanning:** Inspects all containers and `initContainers` with bounded concurrency, ANSI stripping, and byte caps.
 - **Least-Privilege RBAC & Hardened Runtime:** Zero `secrets` access, non-root (`65532`), `readOnlyRootFilesystem: true`, `capabilities.drop: ["ALL"]`.
 - **Observability:** Prometheus `/metrics` endpoint and structured audit logs for leader transitions, CR reconciliation, RCA generation, and remediation approvals.
-- **Headlamp-Inspired Operations Console:** Overview, Incidents (with Incident Detail RCA/Timeline/Topology), Findings, Workloads, Nodes, Network, Storage, Logs, Topology, Changes, Policies, and Settings with dark/light mode, URL-persisted filters, Zod validation, and virtualized tables.
+- **Headlamp-Inspired Operations Console:** Overview, Incidents (with Incident Detail RCA/Timeline/Topology/AI Explain), Findings, Hygiene, Workloads, Nodes, Network, Storage, Logs (with Live Follow), Interactive Topology, Changes, Policies, and Settings with dark/light mode, URL-persisted filters, Zod validation, and virtualized tables.
 
 ---
 

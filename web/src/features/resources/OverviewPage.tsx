@@ -15,6 +15,13 @@ export function OverviewPage({ snapshot, loading, error, onRetry }: OverviewPage
 
   const cards = [
     {
+      label: 'Health Score',
+      value: `${snapshot.healthScore}/100`,
+      sub: `${snapshot.hygiene.length} hygiene findings`,
+      to: '/hygiene',
+      healthy: snapshot.healthScore >= 80,
+    },
+    {
       label: 'Active Incidents',
       value: incidents.length,
       sub: `${errors.filter((e) => e.severity === 'Critical').length} critical findings`,
@@ -66,7 +73,7 @@ export function OverviewPage({ snapshot, loading, error, onRetry }: OverviewPage
         <LoadingSkeleton rows={4} />
       ) : (
         <>
-          <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-5 gap-3">
+          <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-6 gap-3">
             {cards.map((c) => (
               <Link
                 key={c.label}

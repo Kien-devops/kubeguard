@@ -15,9 +15,11 @@ import {
   Network,
   Settings,
   ShieldCheck,
+  CheckCircle2,
   Sun,
   X,
 } from 'lucide-react'
+import { CommandPalette } from './CommandPalette'
 import type { HealthResponse, MonitorSnapshot } from '../types'
 import type { ThemeMode } from '../hooks/useTheme'
 
@@ -60,6 +62,12 @@ export function AppShell({
       label: 'Findings',
       icon: <AlertTriangle className="w-4 h-4" />,
       badge: snapshot.errors.length,
+    },
+    {
+      to: '/hygiene',
+      label: 'Hygiene',
+      icon: <CheckCircle2 className="w-4 h-4" />,
+      badge: snapshot.hygiene.length,
     },
     { to: '/workloads', label: 'Workloads', icon: <Box className="w-4 h-4" /> },
     { to: '/nodes', label: 'Nodes', icon: <Cpu className="w-4 h-4" /> },
@@ -200,6 +208,7 @@ export function AppShell({
           </div>
 
           <div className="flex items-center gap-2">
+            <CommandPalette snapshot={snapshot} />
             {snapshot.status.lastUpdated && (
               <span className="hidden sm:inline text-[11px] font-mono text-zinc-500 dark:text-zinc-400">
                 Updated {new Date(snapshot.status.lastUpdated).toLocaleTimeString()}

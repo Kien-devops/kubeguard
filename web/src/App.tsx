@@ -4,6 +4,7 @@ import { AppShell } from './components/AppShell'
 import { ErrorBoundary } from './components/ErrorBoundary'
 import { ToastProvider } from './components/ToastProvider'
 import { FindingsPage } from './features/findings/FindingsPage'
+import { HygienePage } from './features/hygiene/HygienePage'
 import { IncidentDetailPage } from './features/incidents/IncidentDetailPage'
 import { IncidentsListPage } from './features/incidents/IncidentsListPage'
 import { LogsPage } from './features/logs/LogsPage'
@@ -85,6 +86,7 @@ function ConsoleRoutes() {
           }
         />
         <Route path="/workloads" element={<WorkloadsPage snapshot={snapshot} />} />
+        <Route path="/hygiene" element={<HygienePage snapshot={snapshot} />} />
         <Route path="/nodes" element={<NodesPage snapshot={snapshot} />} />
         <Route path="/network" element={<NetworkPage snapshot={snapshot} />} />
         <Route path="/storage" element={<StoragePage snapshot={snapshot} />} />

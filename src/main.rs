@@ -35,6 +35,10 @@ async fn shutdown_signal() {
 
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
+    if std::env::args().nth(1).as_deref() == Some("mcp") {
+        return kubeguard::mcp::run_stdio_server().await;
+    }
+
     tracing_subscriber::fmt()
         .with_env_filter(
             EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info")),
@@ -60,6 +64,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 client,
                 default_ns,
                 state.snapshot.clone(),
+                state.snapshot_json.clone(),
                 state.updates_tx.clone(),
                 state.metrics.clone(),
                 state.shutdown_rx.clone(),
@@ -101,6 +106,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                                 client,
                                 default_ns,
                                 retry_state.snapshot.clone(),
+                                retry_state.snapshot_json.clone(),
                                 retry_state.updates_tx.clone(),
                                 retry_state.metrics.clone(),
                                 retry_state.shutdown_rx.clone(),

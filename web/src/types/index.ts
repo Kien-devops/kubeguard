@@ -9,6 +9,8 @@ import type {
   ErrorSeveritySchema,
   FindingStatusSchema,
   HealthResponseSchema,
+  HygieneCategorySchema,
+  HygieneFindingSchema,
   IncidentPhaseSchema,
   IncidentRecordSchema,
   IngressSummarySchema,
@@ -35,6 +37,8 @@ import type {
 } from '../schemas/api'
 
 export type ErrorSeverity = z.infer<typeof ErrorSeveritySchema>
+export type HygieneCategory = z.infer<typeof HygieneCategorySchema>
+export type HygieneFinding = z.infer<typeof HygieneFindingSchema>
 export type ErrorComponent = z.infer<typeof ErrorComponentSchema>
 export type FindingStatus = z.infer<typeof FindingStatusSchema>
 export type ErrorEvent = z.infer<typeof ErrorEventSchema>

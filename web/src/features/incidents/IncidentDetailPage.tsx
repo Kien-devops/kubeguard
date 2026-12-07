@@ -1,7 +1,7 @@
 import { useState } from 'react'
 import { Link, useParams } from 'react-router-dom'
-import { ArrowLeft, Copy, ShieldAlert } from 'lucide-react'
-import { requestRemediation } from '../../api/client'
+import { ArrowLeft, Copy, ShieldAlert, Terminal } from 'lucide-react'
+import { explainIncident, requestRemediation, type AiExplainResponse } from '../../api/client'
 import { EmptyState } from '../../components/Skeleton'
 import { StatusBadge } from '../../components/StatusBadge'
 import { useToast } from '../../components/ToastProvider'
@@ -16,6 +16,9 @@ export function IncidentDetailPage({ snapshot }: IncidentDetailPageProps) {
   const { id } = useParams<{ id: string }>()
   const { pushToast } = useToast()
   const [submitting, setSubmitting] = useState(false)
+  const [explaining, setExplaining] = useState(false)
+  const [aiResult, setAiResult] = useState<AiExplainResponse | null>(null)
+  const [aiError, setAiError] = useState<string | null>(null)
 
   const incident = snapshot.incidents.find((i) => i.id === id)
   if (!incident) {
@@ -50,6 +53,19 @@ export function IncidentDetailPage({ snapshot }: IncidentDetailPageProps) {
   const handleCopy = async (text: string) => {
     const ok = await copyTextSafely(text)
     pushToast(ok ? 'Copied to clipboard' : 'Copy failed', ok ? 'success' : 'error')
+  }
+
+  const handleAiExplain = async () => {
+    setExplaining(true)
+    setAiError(null)
+    try {
+      const res = await explainIncident(incident.id)
+      setAiResult(res)
+    } catch (err) {
+      setAiError(err instanceof Error ? err.message : 'AI Explain failed')
+    } finally {
+      setExplaining(false)
+    }
   }
 
   const handleRequestRemediation = async (action: RemediationAction) => {
@@ -106,7 +122,69 @@ export function IncidentDetailPage({ snapshot }: IncidentDetailPageProps) {
         <div className="text-xs font-mono text-zinc-500 dark:text-zinc-400">
           Window: {incident.timelineStart} → {incident.timelineEnd}
         </div>
+        {incident.relatedResources[0] && (
+          <div className="flex flex-wrap items-center gap-2 pt-1">
+            {(() => {
+              const t = incident.relatedResources[0]
+              const nsFlag = t.namespace ? ` -n ${t.namespace}` : ''
+              const cmds = [
+                {
+                  label: 'Copy describe',
+                  cmd: `kubectl describe ${t.kind.toLowerCase()} ${t.name}${nsFlag}`,
+                },
+                ...(t.kind === 'Pod'
+                  ? [
+                      {
+                        label: 'Copy logs --previous',
+                        cmd: `kubectl logs --previous ${t.name}${nsFlag}`,
+                      },
+                      {
+                        label: 'Copy exec',
+                        cmd: `kubectl exec -it ${t.name}${nsFlag} -- /bin/sh`,
+                      },
+                    ]
+                  : []),
+              ]
+              return cmds.map((c) => (
+                <button
+                  key={c.label}
+                  type="button"
+                  onClick={() => handleCopy(c.cmd)}
+                  className="inline-flex items-center gap-1 px-2 py-1 rounded border border-zinc-300 dark:border-zinc-700 text-[11px] font-mono hover:bg-zinc-100 dark:hover:bg-zinc-800"
+                >
+                  <Copy className="w-3 h-3" /> {c.label}
+                </button>
+              ))
+            })()}
+            <button
+              type="button"
+              disabled={explaining}
+              onClick={handleAiExplain}
+              className="inline-flex items-center gap-1 px-2.5 py-1 rounded border border-sky-500/40 bg-sky-500/10 text-sky-700 dark:text-sky-300 text-[11px] font-mono hover:bg-sky-500/20 disabled:opacity-50"
+            >
+              <Terminal className="w-3 h-3" /> {explaining ? 'Analyzing...' : 'AI Explain'}
+            </button>
+          </div>
+        )}
       </div>
+
+      {(aiResult || aiError) && (
+        <div className="rounded border border-zinc-200 dark:border-zinc-800 bg-white dark:bg-zinc-900/70 p-4 space-y-2">
+          <div className="flex items-center justify-between text-xs font-mono text-zinc-500">
+            <span>
+              AI Diagnostics{' '}
+              {aiResult ? `(${aiResult.provider}/${aiResult.model} · redacted ${aiResult.redactedCount} secrets/IPs)` : ''}
+            </span>
+          </div>
+          {aiError ? (
+            <div className="text-xs font-mono text-amber-700 dark:text-amber-300">{aiError}</div>
+          ) : (
+            <pre className="text-xs font-mono whitespace-pre-wrap leading-relaxed text-zinc-800 dark:text-zinc-200">
+              {aiResult?.explanation}
+            </pre>
+          )}
+        </div>
+      )}
 
       {/* Root Cause Analysis */}
       <div className="grid grid-cols-1 lg:grid-cols-3 gap-4">

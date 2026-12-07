@@ -1,6 +1,6 @@
 import { useEffect, useState } from 'react'
 import { useQuery, useQueryClient } from '@tanstack/react-query'
-import { fetchHealth, fetchResources } from '../api/client'
+import { fetchHealth, fetchResources, withAuthUrl } from '../api/client'
 import { MonitorSnapshotSchema } from '../schemas/api'
 import type { MonitorSnapshot } from '../types'
 
@@ -22,6 +22,8 @@ export const EMPTY_SNAPSHOT: MonitorSnapshot = {
   services: [],
   ingresses: [],
   pvcs: [],
+  hygiene: [],
+  healthScore: 100,
   collectionHealth: [],
   stale: false,
   metricsAvailable: false,
@@ -46,7 +48,7 @@ export function useClusterStream() {
   })
 
   useEffect(() => {
-    const source = new EventSource('/api/events/stream')
+    const source = new EventSource(withAuthUrl('/api/events/stream'))
     source.onopen = () => setSseConnected(true)
     source.onerror = () => setSseConnected(false)
 

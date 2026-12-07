@@ -3,7 +3,7 @@ use std::collections::{HashMap, HashSet};
 use chrono::{DateTime, Utc};
 
 use crate::{
-    crd::{ErrorSeverity, FindingStatus},
+    crd::{ErrorSeverity, FindingStatus, SystemError},
     models::{compute_fingerprint, ErrorRecord},
 };
 
@@ -35,6 +35,46 @@ impl FindingTracker {
 
     pub fn tracked_len(&self) -> usize {
         self.entries.len()
+    }
+
+    /// Hydrate lifecycle history (`firstSeen`, `lastSeen`, `occurrences`, `resolvedAt`)
+    /// from existing `SystemError` CRs on startup so pod restarts do not reset counters.
+    pub fn hydrate_from_crds(&mut self, items: &[SystemError]) {
+        for cr in items {
+            let Some(fp) = cr.spec.fingerprint.as_ref().filter(|s| !s.is_empty()) else {
+                continue;
+            };
+            let last_seen = cr
+                .spec
+                .last_seen
+                .clone()
+                .unwrap_or_else(|| cr.spec.timestamp.clone());
+            let first_seen = cr
+                .spec
+                .first_seen
+                .clone()
+                .unwrap_or_else(|| last_seen.clone());
+            let last_seen_ts = DateTime::parse_from_rfc3339(&last_seen)
+                .map(|d| d.with_timezone(&Utc))
+                .unwrap_or_else(|_| Utc::now());
+            let resolved_at_ts = cr
+                .spec
+                .resolved_at
+                .as_deref()
+                .and_then(|s| DateTime::parse_from_rfc3339(s).ok())
+                .map(|d| d.with_timezone(&Utc));
+            let active = cr.spec.status.unwrap_or(FindingStatus::Active) == FindingStatus::Active;
+
+            self.entries.entry(fp.clone()).or_insert(TrackedEntry {
+                first_seen,
+                last_seen,
+                last_seen_ts,
+                occurrences: cr.spec.occurrences.unwrap_or(1).max(1),
+                active,
+                resolved_at: cr.spec.resolved_at.clone(),
+                resolved_at_ts,
+            });
+        }
     }
 
     /// Deduplicate findings by fingerprint and enrich each finding with lifecycle metadata.
