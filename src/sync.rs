@@ -129,6 +129,7 @@ pub fn spawn_monitor_loop(
     snapshot_json: Arc<RwLock<(Arc<MonitorSnapshot>, Arc<String>)>>,
     updates_tx: broadcast::Sender<Arc<MonitorSnapshot>>,
     metrics: MetricsRegistry,
+    silences: Arc<RwLock<std::collections::HashMap<String, crate::models::IncidentSilence>>>,
     mut shutdown_rx: watch::Receiver<bool>,
 ) -> mpsc::Sender<()> {
     let (manual_tx, mut manual_rx) = mpsc::channel::<()>(16);
@@ -327,6 +328,14 @@ pub fn spawn_monitor_loop(
                 scan_interval_seconds: active_spec.scan_interval_seconds,
                 is_leader: leader,
             });
+
+            {
+                let silences_guard = silences.read().await;
+                crate::api::errors::apply_silences_to_snapshot(
+                    &mut outcome.snapshot,
+                    &silences_guard,
+                );
+            }
 
             if leader && !*shutdown_rx.borrow() {
                 reconcile_system_errors(

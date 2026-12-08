@@ -67,6 +67,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 state.snapshot_json.clone(),
                 state.updates_tx.clone(),
                 state.metrics.clone(),
+                state.silences.clone(),
                 state.shutdown_rx.clone(),
             );
             *state.rescan_tx.write().await = Some(tx);
@@ -109,6 +110,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                                 retry_state.snapshot_json.clone(),
                                 retry_state.updates_tx.clone(),
                                 retry_state.metrics.clone(),
+                                retry_state.silences.clone(),
                                 retry_state.shutdown_rx.clone(),
                             );
                             *retry_state.rescan_tx.write().await = Some(tx);

@@ -187,6 +187,24 @@ pub struct IncidentRecord {
     #[serde(default)]
     pub timeline: Vec<TimelineEvent>,
     pub fingerprint: String,
+    #[serde(default)]
+    pub silenced: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub silenced_until: Option<String>,
+}
+
+/// Active incident silence rule keyed by incident fingerprint.
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct IncidentSilence {
+    pub fingerprint: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub incident_title: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub silenced_until: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+    pub created_at: String,
 }
 
 impl IncidentRecord {
@@ -297,6 +315,10 @@ pub struct PodSummary {
     pub config_map_refs: Vec<String>,
     #[serde(default)]
     pub secret_refs: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cpu_usage: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub memory_usage: Option<String>,
 }
 
 /// Service summary for Component Explorer & RCA.
@@ -325,6 +347,12 @@ pub struct IngressSummary {
     pub issue: Option<String>,
     #[serde(default)]
     pub backend_services: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub probe_status: Option<u16>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub probe_latency_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub probe_ok: Option<bool>,
 }
 
 /// PVC summary for Component Explorer.

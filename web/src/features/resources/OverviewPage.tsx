@@ -25,11 +25,33 @@ export function OverviewPage({ snapshot, loading, error, onRetry }: OverviewPage
 
   const scopedIncidents = useMemo(
     () =>
-      namespace === 'all'
+      (namespace === 'all'
         ? incidents
-        : incidents.filter((i) => i.namespace === namespace || !i.namespace),
+        : incidents.filter((i) => i.namespace === namespace || !i.namespace)
+      ).filter((i) => !i.silenced),
     [incidents, namespace],
   )
+
+  const silencedCount = useMemo(
+    () => incidents.filter((i) => i.silenced).length,
+    [incidents],
+  )
+
+  const topPods = useMemo(() => {
+    const scoped =
+      namespace === 'all'
+        ? snapshot.pods
+        : snapshot.pods.filter((p) => p.namespace === namespace)
+    return scoped
+      .filter((p) => p.memoryUsage || p.cpuUsage)
+      .map((p) => ({
+        pod: p,
+        memBytes: parseMemoryBytes(p.memoryUsage) ?? 0,
+        cpuMilli: parseCpuMillicores(p.cpuUsage) ?? 0,
+      }))
+      .sort((a, b) => b.memBytes - a.memBytes || b.cpuMilli - a.cpuMilli)
+      .slice(0, 6)
+  }, [snapshot.pods, namespace])
 
   const namespaceMatrix = useMemo(() => {
     const map = new Map<
@@ -74,7 +96,10 @@ export function OverviewPage({ snapshot, loading, error, onRetry }: OverviewPage
     {
       label: 'Active Incidents',
       value: scopedIncidents.length,
-      sub: `${errors.filter((e) => e.severity === 'Critical').length} critical findings`,
+      sub:
+        silencedCount > 0
+          ? `${silencedCount} silenced · ${errors.filter((e) => e.severity === 'Critical').length} crit`
+          : `${errors.filter((e) => e.severity === 'Critical').length} critical findings`,
       to: '/incidents',
       healthy: scopedIncidents.length === 0,
     },
@@ -310,7 +335,45 @@ export function OverviewPage({ snapshot, loading, error, onRetry }: OverviewPage
             </div>
           </div>
 
-          {/* Incidents & Collectors */}
+          {/* Incidents, Top Consumers & Collectors */}
+          {topPods.length > 0 && (
+            <div className="rounded-lg border border-zinc-200 dark:border-zinc-800 bg-white dark:bg-zinc-900/60 p-4 space-y-3">
+              <div className="flex items-center justify-between">
+                <h2 className="text-xs font-mono uppercase tracking-wider text-zinc-500">
+                  Top Pod Resource Consumers
+                </h2>
+                <Link
+                  to="/workloads"
+                  className="text-xs font-mono text-sky-600 dark:text-sky-400 hover:underline"
+                >
+                  All pods
+                </Link>
+              </div>
+              <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-2.5">
+                {topPods.map(({ pod }) => (
+                  <Link
+                    key={`${pod.namespace}/${pod.name}`}
+                    to={`/topology?focus=${encodeURIComponent(`Pod:${pod.namespace}/${pod.name}`)}&ns=${encodeURIComponent(pod.namespace)}`}
+                    className="rounded-md border border-zinc-200 dark:border-zinc-800 hover:border-sky-500/40 p-2.5 flex items-center justify-between gap-2 text-xs font-mono tabular-nums transition-colors"
+                  >
+                    <div className="min-w-0">
+                      <div className="font-medium truncate">{pod.name}</div>
+                      <div className="text-[10px] text-zinc-500 truncate">
+                        {pod.namespace} {pod.nodeName ? `· ${pod.nodeName}` : ''}
+                      </div>
+                    </div>
+                    <div className="text-right shrink-0 text-[11px]">
+                      <div className="text-zinc-900 dark:text-zinc-100 font-medium">
+                        {pod.memoryUsage ?? '-'}
+                      </div>
+                      <div className="text-[10px] text-zinc-500">{pod.cpuUsage ?? '-'}</div>
+                    </div>
+                  </Link>
+                ))}
+              </div>
+            </div>
+          )}
+
           <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
             <div className="rounded-lg border border-zinc-200 dark:border-zinc-800 bg-white dark:bg-zinc-900/60 p-4 space-y-3">
               <div className="flex items-center justify-between">

@@ -58,3 +58,29 @@ pub async fn api_policies(State(state): State<AppState>) -> impl IntoResponse {
         notifications,
     })
 }
+
+pub async fn api_test_notifications() -> impl IntoResponse {
+    let config = NotificationConfig::from_env();
+    if !config.any_enabled() {
+        return (
+            axum::http::StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({
+                "error": "No notification channels configured. Set KUBEGUARD_TELEGRAM_*, KUBEGUARD_DISCORD_WEBHOOK_URL, KUBEGUARD_SLACK_WEBHOOK_URL, or KUBEGUARD_WEBHOOK_URL.",
+                "results": []
+            })),
+        );
+    }
+    let results = crate::notify::send_test_notification(&config).await;
+    let all_ok = results.iter().all(|r| r.ok);
+    (
+        if all_ok {
+            axum::http::StatusCode::OK
+        } else {
+            axum::http::StatusCode::BAD_GATEWAY
+        },
+        Json(serde_json::json!({
+            "ok": all_ok,
+            "results": results,
+        })),
+    )
+}

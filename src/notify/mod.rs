@@ -291,7 +291,12 @@ impl NotificationDispatcher {
         if !self.is_enabled() {
             return;
         }
-        let alerts = self.evaluate_diff(incidents, Utc::now());
+        let unsilenced: Vec<IncidentRecord> = incidents
+            .iter()
+            .filter(|i| !i.silenced)
+            .cloned()
+            .collect();
+        let alerts = self.evaluate_diff(&unsilenced, Utc::now());
         if alerts.is_empty() {
             return;
         }
@@ -376,4 +381,134 @@ impl NotificationDispatcher {
             }
         }
     }
+}
+
+#[derive(Clone, Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ChannelTestResult {
+    pub channel: String,
+    pub ok: bool,
+    pub detail: String,
+}
+
+/// Send a one-off test notification to every configured channel and report per-channel results.
+pub async fn send_test_notification(config: &NotificationConfig) -> Vec<ChannelTestResult> {
+    let mut results = Vec::new();
+    let client = match reqwest::Client::builder()
+        .timeout(Duration::from_secs(10))
+        .build()
+    {
+        Ok(c) => c,
+        Err(err) => {
+            results.push(ChannelTestResult {
+                channel: "http_client".to_string(),
+                ok: false,
+                detail: err.to_string(),
+            });
+            return results;
+        }
+    };
+
+    let ts = Utc::now().to_rfc3339();
+    let text = format!(
+        "[KubeGuard TEST] Notification channel check succeeded at {ts}."
+    );
+
+    if let (Some(token), Some(chat_id)) = (
+        config.telegram_bot_token.as_deref(),
+        config.telegram_chat_id.as_deref(),
+    ) {
+        let url = format!("https://api.telegram.org/bot{token}/sendMessage");
+        let res = client
+            .post(url)
+            .json(&json!({ "chat_id": chat_id, "text": text }))
+            .send()
+            .await;
+        results.push(match res {
+            Ok(r) if r.status().is_success() => ChannelTestResult {
+                channel: "telegram".to_string(),
+                ok: true,
+                detail: format!("HTTP {}", r.status().as_u16()),
+            },
+            Ok(r) => ChannelTestResult {
+                channel: "telegram".to_string(),
+                ok: false,
+                detail: format!("HTTP {}", r.status().as_u16()),
+            },
+            Err(e) => ChannelTestResult {
+                channel: "telegram".to_string(),
+                ok: false,
+                detail: e.to_string(),
+            },
+        });
+    }
+
+    if let Some(url) = config.discord_webhook_url.as_deref() {
+        let res = client.post(url).json(&json!({ "content": text })).send().await;
+        results.push(match res {
+            Ok(r) if r.status().is_success() => ChannelTestResult {
+                channel: "discord".to_string(),
+                ok: true,
+                detail: format!("HTTP {}", r.status().as_u16()),
+            },
+            Ok(r) => ChannelTestResult {
+                channel: "discord".to_string(),
+                ok: false,
+                detail: format!("HTTP {}", r.status().as_u16()),
+            },
+            Err(e) => ChannelTestResult {
+                channel: "discord".to_string(),
+                ok: false,
+                detail: e.to_string(),
+            },
+        });
+    }
+
+    if let Some(url) = config.slack_webhook_url.as_deref() {
+        let res = client.post(url).json(&json!({ "text": text })).send().await;
+        results.push(match res {
+            Ok(r) if r.status().is_success() => ChannelTestResult {
+                channel: "slack".to_string(),
+                ok: true,
+                detail: format!("HTTP {}", r.status().as_u16()),
+            },
+            Ok(r) => ChannelTestResult {
+                channel: "slack".to_string(),
+                ok: false,
+                detail: format!("HTTP {}", r.status().as_u16()),
+            },
+            Err(e) => ChannelTestResult {
+                channel: "slack".to_string(),
+                ok: false,
+                detail: e.to_string(),
+            },
+        });
+    }
+
+    if let Some(url) = config.webhook_url.as_deref() {
+        let res = client
+            .post(url)
+            .json(&json!({ "kind": "Test", "message": text, "timestamp": ts }))
+            .send()
+            .await;
+        results.push(match res {
+            Ok(r) if r.status().is_success() => ChannelTestResult {
+                channel: "webhook".to_string(),
+                ok: true,
+                detail: format!("HTTP {}", r.status().as_u16()),
+            },
+            Ok(r) => ChannelTestResult {
+                channel: "webhook".to_string(),
+                ok: false,
+                detail: format!("HTTP {}", r.status().as_u16()),
+            },
+            Err(e) => ChannelTestResult {
+                channel: "webhook".to_string(),
+                ok: false,
+                detail: e.to_string(),
+            },
+        });
+    }
+
+    results
 }

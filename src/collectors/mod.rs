@@ -31,11 +31,11 @@ use tracing::warn;
 use crate::{
     collectors::{
         events::build_event_index,
-        hygiene::{collect_hygiene, HygieneInputs},
+        hygiene::{collect_ha_hygiene, collect_hygiene, HygieneInputs},
         logs::execute_log_tasks,
-        network::{collect_network, NetworkInputs},
+        network::{collect_network, probe_ingress_backends, NetworkInputs},
         nodes::{collect_nodes, fetch_node_metrics},
-        pods::collect_pods,
+        pods::{collect_pods, fetch_pod_metrics},
         storage::collect_storage,
         workloads::{collect_workloads, index_replicaset_owners, WorkloadInputs},
     },
@@ -118,6 +118,7 @@ pub async fn collect_snapshot_with_status(
     let (
         events_res,
         (node_metrics, metrics_available),
+        pod_metrics,
         nodes_res,
         pods_res,
         deployments_res,
@@ -133,6 +134,7 @@ pub async fn collect_snapshot_with_status(
     ) = tokio::join!(
         fetch_list::<Event>(client, "Event", metrics),
         fetch_node_metrics(client, metrics),
+        fetch_pod_metrics(client, metrics),
         fetch_list::<Node>(client, "Node", metrics),
         fetch_list::<Pod>(client, "Pod", metrics),
         fetch_list::<Deployment>(client, "Deployment", metrics),
@@ -263,7 +265,7 @@ pub async fn collect_snapshot_with_status(
     let (node_summaries, nodes_health) =
         collect_nodes(&nodes, &node_metrics, &event_index, &now, &mut errors);
 
-    let (pod_summaries, pods_health, log_tasks) = collect_pods(
+    let (mut pod_summaries, pods_health, log_tasks) = collect_pods(
         &all_pods,
         &spec.namespaces,
         !patterns.is_empty(),
@@ -271,6 +273,12 @@ pub async fn collect_snapshot_with_status(
         &now,
         &mut errors,
     );
+    for pod in &mut pod_summaries {
+        if let Some((cpu, mem)) = pod_metrics.get(&(pod.namespace.clone(), pod.name.clone())) {
+            pod.cpu_usage = cpu.clone();
+            pod.memory_usage = mem.clone();
+        }
+    }
 
     execute_log_tasks(
         client,
@@ -297,7 +305,7 @@ pub async fn collect_snapshot_with_status(
         &mut errors,
     );
 
-    let (service_summaries, services_health, ingress_summaries) = collect_network(
+    let (service_summaries, services_health, mut ingress_summaries) = collect_network(
         NetworkInputs {
             services: &services,
             endpoint_slices: &endpoint_slices,
@@ -311,11 +319,12 @@ pub async fn collect_snapshot_with_status(
         &now,
         &mut errors,
     );
+    probe_ingress_backends(&mut ingress_summaries, &services).await;
 
     let (pvc_summaries, pvcs_health) =
         collect_storage(&pvcs, &spec.namespaces, &event_index, &now, &mut errors);
 
-    let hygiene = collect_hygiene(
+    let mut hygiene = collect_hygiene(
         HygieneInputs {
             pods: &all_pods,
             pvcs: &pvcs,
@@ -325,6 +334,14 @@ pub async fn collect_snapshot_with_status(
         },
         &spec.namespaces,
     );
+    hygiene.extend(collect_ha_hygiene(
+        &workload_summaries,
+        &pod_summaries,
+        &ingress_summaries,
+        &node_summaries,
+        &replicaset_owners,
+        &spec.namespaces,
+    ));
 
     let critical_count = errors
         .iter()

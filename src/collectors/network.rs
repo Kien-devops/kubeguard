@@ -374,8 +374,100 @@ pub fn collect_network(
             healthy,
             issue,
             backend_services,
+            probe_status: None,
+            probe_latency_ms: None,
+            probe_ok: None,
         });
     }
 
     (service_summaries, services_health, ingress_summaries)
+}
+
+/// Best-effort bounded HTTP probe against each healthy Ingress's first backend Service
+/// over in-cluster DNS (`http://<svc>.<ns>.svc.cluster.local:<port>/`).
+/// Runs with a strict 2s timeout and bounded concurrency so slow/unreachable backends never block scans.
+pub async fn probe_ingress_backends(ingresses: &mut [IngressSummary], services: &[Service]) {
+    use futures::stream::{self, StreamExt};
+    use std::time::{Duration, Instant};
+
+    if ingresses.is_empty() {
+        return;
+    }
+
+    let svc_ports: HashMap<(String, String), i32> = services
+        .iter()
+        .filter_map(|s| {
+            let ns = s.namespace().unwrap_or_else(|| "default".to_string());
+            let name = s.name_any();
+            let port = s
+                .spec
+                .as_ref()
+                .and_then(|sp| sp.ports.as_ref())
+                .and_then(|ports| ports.first())
+                .map(|p| p.port)?;
+            Some(((ns, name), port))
+        })
+        .collect();
+
+    let Ok(http) = reqwest::Client::builder()
+        .timeout(Duration::from_secs(2))
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+    else {
+        return;
+    };
+
+    let targets: Vec<(usize, String)> = ingresses
+        .iter()
+        .enumerate()
+        .take(16)
+        .filter_map(|(idx, ing)| {
+            if !ing.healthy {
+                return None;
+            }
+            let svc_name = ing.backend_services.first()?;
+            let port = svc_ports
+                .get(&(ing.namespace.clone(), svc_name.clone()))
+                .copied()
+                .unwrap_or(80);
+            let url = format!(
+                "http://{}.{}.svc.cluster.local:{}/",
+                svc_name, ing.namespace, port
+            );
+            Some((idx, url))
+        })
+        .collect();
+
+    let results: Vec<(usize, Option<u16>, u64, bool)> = stream::iter(targets)
+        .map(|(idx, url)| {
+            let client = http.clone();
+            async move {
+                let started = Instant::now();
+                match client.get(&url).send().await {
+                    Ok(resp) => {
+                        let code = resp.status().as_u16();
+                        let ms = started.elapsed().as_millis() as u64;
+                        (idx, Some(code), ms, code < 500)
+                    }
+                    Err(_) => {
+                        let ms = started.elapsed().as_millis() as u64;
+                        (idx, None, ms, false)
+                    }
+                }
+            }
+        })
+        .buffer_unordered(8)
+        .collect()
+        .await;
+
+    for (idx, status, latency_ms, ok) in results {
+        if let Some(ing) = ingresses.get_mut(idx) {
+            // Only populate probe fields if we got an HTTP response (avoid noisy DNS failures when running locally off-cluster)
+            if status.is_some() {
+                ing.probe_status = status;
+                ing.probe_latency_ms = Some(latency_ms);
+                ing.probe_ok = Some(ok);
+            }
+        }
+    }
 }

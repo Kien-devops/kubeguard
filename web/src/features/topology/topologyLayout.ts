@@ -246,9 +246,13 @@ export function enrichNodeMeta(
         (p) => p.name === node.name && p.namespace === (node.namespace ?? ''),
       )
       if (!pod) return { hasIncident }
+      const usage =
+        pod.cpuUsage || pod.memoryUsage
+          ? [pod.cpuUsage, pod.memoryUsage].filter(Boolean).join(' · ')
+          : `${pod.ready} ready`
       return {
         subtitle: pod.nodeName ? `on ${pod.nodeName}` : pod.phase,
-        metricLeft: `${pod.ready} ready`,
+        metricLeft: usage,
         metricRight: `${pod.restarts}r`,
         restarts: pod.restarts,
         hasIncident,
@@ -289,7 +293,11 @@ export function enrichNodeMeta(
       if (!ing) return { hasIncident }
       return {
         subtitle: ing.hosts[0] ?? 'no host',
-        metricLeft: `${ing.backendServices.length} svc`,
+        metricLeft:
+          ing.probeStatus !== undefined
+            ? `HTTP ${ing.probeStatus} · ${ing.probeLatencyMs ?? 0}ms`
+            : `${ing.backendServices.length} svc`,
+        metricRight: ing.hosts[0] ? ing.hosts[0].split('.')[0] : undefined,
         hasIncident,
       }
     }

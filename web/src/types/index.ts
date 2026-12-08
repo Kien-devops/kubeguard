@@ -13,10 +13,12 @@ import type {
   HygieneFindingSchema,
   IncidentPhaseSchema,
   IncidentRecordSchema,
+  IncidentSilenceSchema,
   IngressSummarySchema,
   KindCollectionStatusSchema,
   MonitorSnapshotSchema,
   NodeSummarySchema,
+  NotificationTestResponseSchema,
   PodLogsResponseSchema,
   PodSummarySchema,
   PoliciesResponseSchema,
@@ -26,6 +28,7 @@ import type {
   RemediationPolicySchema,
   RemediationRecordSchema,
   ResourceRefSchema,
+  ResourceYamlResponseSchema,
   RootCauseCandidateSchema,
   ServiceSummarySchema,
   SystemMonitorStatusSchema,
@@ -48,6 +51,9 @@ export type RootCauseCandidate = z.infer<typeof RootCauseCandidateSchema>
 export type TimelineEvent = z.infer<typeof TimelineEventSchema>
 export type IncidentPhase = z.infer<typeof IncidentPhaseSchema>
 export type IncidentRecord = z.infer<typeof IncidentRecordSchema>
+export type IncidentSilence = z.infer<typeof IncidentSilenceSchema>
+export type ResourceYamlResponse = z.infer<typeof ResourceYamlResponseSchema>
+export type NotificationTestResponse = z.infer<typeof NotificationTestResponseSchema>
 export type TopologyNode = z.infer<typeof TopologyNodeSchema>
 export type TopologyEdge = z.infer<typeof TopologyEdgeSchema>
 export type TopologyGraph = z.infer<typeof TopologyGraphSchema>

@@ -95,8 +95,8 @@ export function AppShell({
           to: '/incidents',
           label: 'Incidents',
           icon: <Activity className="w-4 h-4 shrink-0" />,
-          badge: snapshot.incidents.length,
-          badgeAlert: snapshot.incidents.some((i) => i.severity === 'Critical'),
+          badge: snapshot.incidents.filter((i) => !i.silenced).length,
+          badgeAlert: snapshot.incidents.some((i) => !i.silenced && i.severity === 'Critical'),
         },
         {
           to: '/findings',

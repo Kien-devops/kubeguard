@@ -100,6 +100,37 @@ export const IncidentRecordSchema = z.object({
   alternativeHypotheses: z.array(z.string()).default([]),
   timeline: z.array(TimelineEventSchema).default([]),
   fingerprint: z.string(),
+  silenced: z.boolean().default(false),
+  silencedUntil: z.string().optional(),
+})
+
+export const IncidentSilenceSchema = z.object({
+  fingerprint: z.string(),
+  incidentTitle: z.string().optional(),
+  silencedUntil: z.string().optional(),
+  reason: z.string().optional(),
+  createdAt: z.string(),
+})
+
+export const ResourceYamlResponseSchema = z.object({
+  kind: z.string(),
+  namespace: z.string().nullable().optional(),
+  name: z.string(),
+  yaml: z.string(),
+})
+
+export const NotificationTestResponseSchema = z.object({
+  ok: z.boolean().optional(),
+  error: z.string().optional(),
+  results: z
+    .array(
+      z.object({
+        channel: z.string(),
+        ok: z.boolean(),
+        detail: z.string(),
+      }),
+    )
+    .default([]),
 })
 
 export const TopologyNodeSchema = z.object({
@@ -171,6 +202,8 @@ export const PodSummarySchema = z.object({
   pvcRefs: z.array(z.string()).default([]),
   configMapRefs: z.array(z.string()).default([]),
   secretRefs: z.array(z.string()).default([]),
+  cpuUsage: z.string().optional(),
+  memoryUsage: z.string().optional(),
 })
 
 export const WorkloadSummarySchema = z.object({
@@ -200,6 +233,9 @@ export const IngressSummarySchema = z.object({
   healthy: z.boolean(),
   issue: z.string().optional(),
   backendServices: z.array(z.string()).default([]),
+  probeStatus: z.number().optional(),
+  probeLatencyMs: z.number().optional(),
+  probeOk: z.boolean().optional(),
 })
 
 export const PvcSummarySchema = z.object({

@@ -5,14 +5,14 @@ pub mod logs;
 pub mod resources;
 pub mod status;
 
-use std::sync::Arc;
+use std::{collections::HashMap, sync::Arc};
 
 use axum::{
     extract::{Request, State},
     http::{header, HeaderValue, StatusCode, Uri},
     middleware::{self, Next},
     response::{IntoResponse, Response},
-    routing::{get, post},
+    routing::{delete, get, post},
     Json, Router,
 };
 use rust_embed::RustEmbed;
@@ -22,7 +22,7 @@ use tower_http::compression::CompressionLayer;
 use crate::{
     k8s::ClusterConnectionInfo,
     metrics::MetricsRegistry,
-    models::{MonitorSnapshot, RemediationPolicy, RemediationRecord},
+    models::{IncidentSilence, MonitorSnapshot, RemediationPolicy, RemediationRecord},
 };
 
 #[derive(RustEmbed)]
@@ -44,6 +44,7 @@ pub struct AppState {
     pub rescan_tx: Arc<RwLock<Option<mpsc::Sender<()>>>>,
     pub remediation_policy: Arc<RwLock<RemediationPolicy>>,
     pub remediations: Arc<RwLock<Vec<RemediationRecord>>>,
+    pub silences: Arc<RwLock<HashMap<String, IncidentSilence>>>,
     pub shutdown_tx: watch::Sender<bool>,
     pub shutdown_rx: watch::Receiver<bool>,
     pub default_namespace: String,
@@ -97,6 +98,7 @@ impl AppState {
             rescan_tx: Arc::new(RwLock::new(None)),
             remediation_policy: Arc::new(RwLock::new(policy)),
             remediations: Arc::new(RwLock::new(Vec::new())),
+            silences: Arc::new(RwLock::new(HashMap::new())),
             shutdown_tx,
             shutdown_rx,
             default_namespace: default_namespace_from_env(),
@@ -217,6 +219,19 @@ pub fn build_router(state: AppState) -> Router {
             post(errors::api_incident_explain),
         )
         .route(
+            "/api/incidents/:id/silence",
+            post(errors::api_silence_incident).delete(errors::api_unsilence_incident),
+        )
+        .route("/api/silences", get(errors::api_list_silences))
+        .route(
+            "/api/silences/:fingerprint",
+            delete(errors::api_delete_silence_by_fingerprint),
+        )
+        .route(
+            "/api/notifications/test",
+            post(status::api_test_notifications),
+        )
+        .route(
             "/api/remediations",
             get(errors::api_list_remediations).post(errors::api_create_remediation),
         )
@@ -225,6 +240,7 @@ pub fn build_router(state: AppState) -> Router {
             post(errors::api_approve_remediation),
         )
         .route("/api/resources", get(resources::api_resources))
+        .route("/api/resource/yaml", get(resources::api_resource_yaml))
         .route("/api/topology", get(resources::api_topology))
         .route("/api/hygiene", get(resources::api_hygiene))
         .route("/api/events/stream", get(events::api_events_stream))

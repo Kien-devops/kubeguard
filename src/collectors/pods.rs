@@ -601,8 +601,145 @@ pub fn collect_pods(
             pvc_refs,
             config_map_refs,
             secret_refs,
+            cpu_usage: None,
+            memory_usage: None,
         });
     }
 
     (pod_summaries, pods_health, log_tasks)
+}
+
+fn parse_cpu_nanocores(raw: &str) -> Option<u64> {
+    let s = raw.trim();
+    if let Some(v) = s.strip_suffix('n') {
+        v.parse::<u64>().ok()
+    } else if let Some(v) = s.strip_suffix('u') {
+        v.parse::<u64>().ok().map(|n| n.saturating_mul(1_000))
+    } else if let Some(v) = s.strip_suffix('m') {
+        v.parse::<u64>().ok().map(|n| n.saturating_mul(1_000_000))
+    } else {
+        s.parse::<f64>()
+            .ok()
+            .filter(|v| v.is_finite() && *v >= 0.0)
+            .map(|v| (v * 1_000_000_000.0) as u64)
+    }
+}
+
+fn parse_memory_bytes(raw: &str) -> Option<u64> {
+    let s = raw.trim();
+    if let Some(v) = s.strip_suffix("Ki") {
+        v.parse::<u64>().ok().map(|n| n.saturating_mul(1024))
+    } else if let Some(v) = s.strip_suffix("Mi") {
+        v.parse::<u64>()
+            .ok()
+            .map(|n| n.saturating_mul(1024 * 1024))
+    } else if let Some(v) = s.strip_suffix("Gi") {
+        v.parse::<u64>()
+            .ok()
+            .map(|n| n.saturating_mul(1024 * 1024 * 1024))
+    } else if let Some(v) = s.strip_suffix('K').or_else(|| s.strip_suffix('k')) {
+        v.parse::<u64>().ok().map(|n| n.saturating_mul(1_000))
+    } else if let Some(v) = s.strip_suffix('M') {
+        v.parse::<u64>().ok().map(|n| n.saturating_mul(1_000_000))
+    } else if let Some(v) = s.strip_suffix('G') {
+        v.parse::<u64>()
+            .ok()
+            .map(|n| n.saturating_mul(1_000_000_000))
+    } else {
+        s.parse::<u64>().ok()
+    }
+}
+
+fn format_cpu_millicores(nanocores: u64) -> String {
+    let millis = (nanocores + 500_000) / 1_000_000;
+    format!("{millis}m")
+}
+
+fn format_memory_short(bytes: u64) -> String {
+    const GIB: u64 = 1024 * 1024 * 1024;
+    const MIB: u64 = 1024 * 1024;
+    if bytes >= GIB {
+        format!("{:.1}Gi", bytes as f64 / GIB as f64)
+    } else if bytes >= MIB {
+        format!("{}Mi", (bytes + MIB / 2) / MIB)
+    } else {
+        format!("{}Ki", bytes / 1024)
+    }
+}
+
+/// Optional pod CPU/memory metrics fetched from `metrics.k8s.io/v1beta1` (`PodMetrics`).
+/// Sums container usage per pod and returns `(namespace, pod_name) -> (cpu_usage, memory_usage)`.
+pub async fn fetch_pod_metrics(
+    client: &kube::Client,
+    metrics: &crate::metrics::MetricsRegistry,
+) -> HashMap<(String, String), (Option<String>, Option<String>)> {
+    use std::sync::atomic::Ordering;
+    use kube::{
+        api::{DynamicObject, ListParams},
+        core::GroupVersionKind,
+        discovery::ApiResource,
+        Api,
+    };
+
+    let mut map = HashMap::new();
+    let gvk = GroupVersionKind::gvk("metrics.k8s.io", "v1beta1", "PodMetrics");
+    let ar = ApiResource::from_gvk(&gvk);
+    let api: Api<DynamicObject> = Api::all_with(client.clone(), &ar);
+    let lp = ListParams::default();
+
+    metrics
+        .k8s_api_requests_total
+        .fetch_add(1, Ordering::Relaxed);
+    match crate::k8s::retry_k8s(
+        "list_pod_metrics",
+        crate::k8s::DEFAULT_K8S_REQUEST_TIMEOUT,
+        0,
+        || api.list(&lp),
+    )
+    .await
+    {
+        Ok(list) => {
+            for item in list.items {
+                let ns = item.namespace().unwrap_or_else(|| "default".to_string());
+                let name = item.name_any();
+                let mut total_cpu_nano: u64 = 0;
+                let mut total_mem_bytes: u64 = 0;
+                let mut has_cpu = false;
+                let mut has_mem = false;
+
+                if let Some(containers) = item
+                    .data
+                    .get("containers")
+                    .and_then(|v| v.as_array())
+                {
+                    for c in containers {
+                        if let Some(cpu_str) = c.pointer("/usage/cpu").and_then(|v| v.as_str()) {
+                            if let Some(n) = parse_cpu_nanocores(cpu_str) {
+                                total_cpu_nano = total_cpu_nano.saturating_add(n);
+                                has_cpu = true;
+                            }
+                        }
+                        if let Some(mem_str) = c.pointer("/usage/memory").and_then(|v| v.as_str()) {
+                            if let Some(b) = parse_memory_bytes(mem_str) {
+                                total_mem_bytes = total_mem_bytes.saturating_add(b);
+                                has_mem = true;
+                            }
+                        }
+                    }
+                }
+
+                map.insert(
+                    (ns, name),
+                    (
+                        has_cpu.then(|| format_cpu_millicores(total_cpu_nano)),
+                        has_mem.then(|| format_memory_short(total_mem_bytes)),
+                    ),
+                );
+            }
+        }
+        Err(err) => {
+            tracing::debug!(error = %err, "metrics.k8s.io PodMetrics unavailable; skipping pod usage metrics");
+        }
+    }
+    map
 }

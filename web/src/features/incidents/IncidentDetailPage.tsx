@@ -1,7 +1,13 @@
 import { useState } from 'react'
 import { Link, useParams } from 'react-router-dom'
-import { ArrowLeft, Copy, ShieldAlert, Terminal } from 'lucide-react'
-import { explainIncident, requestRemediation, type AiExplainResponse } from '../../api/client'
+import { ArrowLeft, BellOff, BellRing, Copy, ShieldAlert, Terminal } from 'lucide-react'
+import {
+  explainIncident,
+  requestRemediation,
+  silenceIncident,
+  unsilenceIncident,
+  type AiExplainResponse,
+} from '../../api/client'
 import { EmptyState } from '../../components/Skeleton'
 import { StatusBadge } from '../../components/StatusBadge'
 import { useToast } from '../../components/ToastProvider'
@@ -17,6 +23,7 @@ export function IncidentDetailPage({ snapshot }: IncidentDetailPageProps) {
   const { pushToast } = useToast()
   const [submitting, setSubmitting] = useState(false)
   const [explaining, setExplaining] = useState(false)
+  const [silencing, setSilencing] = useState(false)
   const [aiResult, setAiResult] = useState<AiExplainResponse | null>(null)
   const [aiError, setAiError] = useState<string | null>(null)
 
@@ -89,6 +96,31 @@ export function IncidentDetailPage({ snapshot }: IncidentDetailPageProps) {
     }
   }
 
+  const handleSilenceToggle = async (durationSeconds?: number) => {
+    setSilencing(true)
+    try {
+      if (incident.silenced) {
+        await unsilenceIncident(incident.id)
+        pushToast('Incident unsilenced', 'info')
+      } else {
+        await silenceIncident(incident.id, {
+          durationSeconds,
+          reason: `Silenced from Incident ${incident.id}`,
+        })
+        pushToast(
+          durationSeconds
+            ? `Incident silenced for ${Math.round(durationSeconds / 3600)}h`
+            : 'Incident silenced permanently',
+          'success',
+        )
+      }
+    } catch (err) {
+      pushToast(err instanceof Error ? err.message : 'Silence update failed', 'error')
+    } finally {
+      setSilencing(false)
+    }
+  }
+
   return (
     <div className="space-y-5">
       <div className="flex flex-wrap items-center justify-between gap-3">
@@ -112,9 +144,58 @@ export function IncidentDetailPage({ snapshot }: IncidentDetailPageProps) {
           />
           <StatusBadge variant="info" label={incident.phase} />
           <StatusBadge variant="neutral" label={`Confidence ${incident.confidence}%`} />
+          {incident.silenced && (
+            <StatusBadge
+              variant="info"
+              label={
+                incident.silencedUntil
+                  ? `Silenced until ${new Date(incident.silencedUntil).toLocaleString()}`
+                  : 'Silenced'
+              }
+            />
+          )}
           <span className="text-xs font-mono text-zinc-500 dark:text-zinc-400">
             ns: {incident.namespace ?? 'cluster'}
           </span>
+          <div className="ml-auto flex items-center gap-1.5 text-[11px] font-mono">
+            {incident.silenced ? (
+              <button
+                type="button"
+                disabled={silencing}
+                onClick={() => handleSilenceToggle()}
+                className="inline-flex items-center gap-1 px-2 py-1 rounded-md border border-zinc-300 dark:border-zinc-700 hover:bg-zinc-100 dark:hover:bg-zinc-800"
+              >
+                <BellRing className="w-3 h-3" /> Unmute
+              </button>
+            ) : (
+              <>
+                <button
+                  type="button"
+                  disabled={silencing}
+                  onClick={() => handleSilenceToggle(3600)}
+                  className="inline-flex items-center gap-1 px-2 py-1 rounded-md border border-zinc-300 dark:border-zinc-700 hover:bg-zinc-100 dark:hover:bg-zinc-800"
+                >
+                  <BellOff className="w-3 h-3" /> Mute 1h
+                </button>
+                <button
+                  type="button"
+                  disabled={silencing}
+                  onClick={() => handleSilenceToggle(86400)}
+                  className="px-2 py-1 rounded-md border border-zinc-300 dark:border-zinc-700 hover:bg-zinc-100 dark:hover:bg-zinc-800"
+                >
+                  24h
+                </button>
+                <button
+                  type="button"
+                  disabled={silencing}
+                  onClick={() => handleSilenceToggle(undefined)}
+                  className="px-2 py-1 rounded-md border border-zinc-300 dark:border-zinc-700 hover:bg-zinc-100 dark:hover:bg-zinc-800"
+                >
+                  Mute
+                </button>
+              </>
+            )}
+          </div>
         </div>
         <h1 className="text-base font-semibold text-zinc-900 dark:text-zinc-100">
           {incident.title}

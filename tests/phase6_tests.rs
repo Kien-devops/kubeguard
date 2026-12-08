@@ -209,6 +209,8 @@ fn notification_dispatcher_dedup_escalation_and_resolved() {
         alternative_hypotheses: Vec::new(),
         timeline: Vec::new(),
         fingerprint: "fp-inc-1".to_string(),
+        silenced: false,
+        silenced_until: None,
     };
 
     let t0 = Utc::now();
@@ -447,4 +449,179 @@ async fn mcp_server_initialize_and_tools_list() {
     .unwrap();
     let arr = tools.result.unwrap()["tools"].as_array().unwrap().clone();
     assert_eq!(arr.len(), 5);
+}
+
+#[tokio::test]
+async fn yaml_endpoint_forbids_secrets_and_incident_silence_updates_health_score() {
+    let state = AppState::new(None, None, None);
+    let inc = IncidentRecord {
+        id: "inc-noisy".to_string(),
+        title: "Noisy log warning".to_string(),
+        severity: ErrorSeverity::Warning,
+        namespace: Some("aiops".to_string()),
+        phase: IncidentPhase::Open,
+        root_cause_candidates: Vec::new(),
+        confidence: 80,
+        finding_refs: Vec::new(),
+        related_resources: Vec::new(),
+        timeline_start: "2026-12-08T00:00:00Z".to_string(),
+        timeline_end: "2026-12-08T00:00:00Z".to_string(),
+        evidence_count: 1,
+        recommended_actions: Vec::new(),
+        suggested_checks: Vec::new(),
+        alternative_hypotheses: Vec::new(),
+        timeline: Vec::new(),
+        fingerprint: "fp-noisy-1".to_string(),
+        silenced: false,
+        silenced_until: None,
+    };
+    {
+        let mut snap = MonitorSnapshot {
+            incidents: vec![inc],
+            ..Default::default()
+        };
+        snap.health_score = compute_health_score(&snap);
+        assert_eq!(snap.health_score, 95);
+        *state.snapshot.write().await = std::sync::Arc::new(snap);
+    }
+
+    let app = build_router(state.clone());
+
+    // 1. Secret YAML must be strictly forbidden (403)
+    let secret_res = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/api/resource/yaml?kind=Secret&namespace=default&name=db-pass")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(secret_res.status(), StatusCode::FORBIDDEN);
+
+    // 2. Silence incident -> health score recovers to 100
+    let silence_res = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/incidents/inc-noisy/silence")
+                .header("content-type", "application/json")
+                .body(Body::from(r#"{"durationSeconds":3600,"reason":"known noise"}"#))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(silence_res.status(), StatusCode::OK);
+    {
+        let snap = state.snapshot.read().await;
+        assert!(snap.incidents[0].silenced);
+        assert_eq!(snap.health_score, 100);
+    }
+
+    // 3. Unsilence -> health score drops back to 95
+    let unsilence_res = app
+        .oneshot(
+            Request::builder()
+                .method("DELETE")
+                .uri("/api/incidents/inc-noisy/silence")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(unsilence_res.status(), StatusCode::OK);
+    {
+        let snap = state.snapshot.read().await;
+        assert!(!snap.incidents[0].silenced);
+        assert_eq!(snap.health_score, 95);
+    }
+}
+
+#[test]
+fn ha_hygiene_detects_colocated_replicas_spof_and_node_imbalance() {
+    use kubeguard::collectors::hygiene::collect_ha_hygiene;
+    use kubeguard::models::{IngressSummary, NodeSummary, PodSummary, WorkloadSummary};
+
+    let nodes = vec![
+        NodeSummary {
+            name: "server-tang1".to_string(),
+            ready: true,
+            memory_allocatable: "32Gi".to_string(),
+            memory_usage: Some("2Gi".to_string()),
+            ..Default::default()
+        },
+        NodeSummary {
+            name: "server-tang4".to_string(),
+            ready: true,
+            memory_allocatable: "32Gi".to_string(),
+            memory_usage: Some("16Gi".to_string()),
+            ..Default::default()
+        },
+    ];
+    let workloads = vec![
+        WorkloadSummary {
+            kind: "Deployment".to_string(),
+            namespace: "anhvan".to_string(),
+            name: "anhvan-app".to_string(),
+            desired: 2,
+            ready: 2,
+            healthy: true,
+            issue: None,
+        },
+        WorkloadSummary {
+            kind: "Deployment".to_string(),
+            namespace: "kube-system".to_string(),
+            name: "traefik".to_string(),
+            desired: 1,
+            ready: 1,
+            healthy: true,
+            issue: None,
+        },
+    ];
+    let pods = vec![
+        PodSummary {
+            namespace: "anhvan".to_string(),
+            name: "anhvan-app-rs-1".to_string(),
+            phase: "Running".to_string(),
+            node_name: Some("server-tang4".to_string()),
+            owner_kind: Some("ReplicaSet".to_string()),
+            owner_name: Some("anhvan-app-rs".to_string()),
+            ..Default::default()
+        },
+        PodSummary {
+            namespace: "anhvan".to_string(),
+            name: "anhvan-app-rs-2".to_string(),
+            phase: "Running".to_string(),
+            node_name: Some("server-tang4".to_string()),
+            owner_kind: Some("ReplicaSet".to_string()),
+            owner_name: Some("anhvan-app-rs".to_string()),
+            ..Default::default()
+        },
+    ];
+    let ingresses = vec![IngressSummary {
+        namespace: "anhvan".to_string(),
+        name: "anhvan-ingress".to_string(),
+        hosts: vec!["anhvan.onprem.site".to_string()],
+        healthy: true,
+        ..Default::default()
+    }];
+    let mut rs_owners = std::collections::HashMap::new();
+    rs_owners.insert(
+        ("anhvan".to_string(), "anhvan-app-rs".to_string()),
+        "anhvan-app".to_string(),
+    );
+
+    let findings = collect_ha_hygiene(
+        &workloads,
+        &pods,
+        &ingresses,
+        &nodes,
+        &rs_owners,
+        &["*".to_string()],
+    );
+    assert!(findings.iter().any(|f| f.issue.contains("colocated")));
+    assert!(findings.iter().any(|f| f.issue.contains("Single replica (SPOF)")));
+    assert!(findings.iter().any(|f| f.issue.contains("Node memory imbalance")));
 }

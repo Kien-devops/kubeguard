@@ -56,6 +56,15 @@ export function NetworkPage({ snapshot }: { snapshot: MonitorSnapshot }) {
       details: [
         { label: 'Hosts', value: i.hosts.join(', ') || '-' },
         { label: 'Backend Services', value: i.backendServices.join(', ') || '-' },
+        ...(i.probeStatus !== undefined
+          ? [
+              {
+                label: 'HTTP Probe',
+                value: `HTTP ${i.probeStatus} (${i.probeLatencyMs ?? 0}ms)`,
+                alert: i.probeOk === false,
+              },
+            ]
+          : []),
         ...(i.issue ? [{ label: 'Issue', value: i.issue, alert: true }] : []),
       ],
     })
@@ -118,6 +127,24 @@ export function NetworkPage({ snapshot }: { snapshot: MonitorSnapshot }) {
               { key: 'ns', header: 'Namespace', render: (i) => <span className="font-mono">{i.namespace}</span> },
               { key: 'name', header: 'Name', render: (i) => <span className="font-mono font-medium">{i.name}</span> },
               { key: 'hosts', header: 'Hosts', render: (i) => <span className="font-mono">{i.hosts.join(', ') || '-'}</span> },
+              {
+                key: 'probe',
+                header: 'HTTP Probe',
+                render: (i) =>
+                  i.probeStatus !== undefined ? (
+                    <span
+                      className={`font-mono tabular-nums ${
+                        i.probeOk === false
+                          ? 'text-red-600 dark:text-red-400 font-medium'
+                          : 'text-emerald-600 dark:text-emerald-400'
+                      }`}
+                    >
+                      {i.probeStatus} · {i.probeLatencyMs ?? 0}ms
+                    </span>
+                  ) : (
+                    <span className="font-mono text-zinc-400">-</span>
+                  ),
+              },
               {
                 key: 'healthy',
                 header: 'Status',

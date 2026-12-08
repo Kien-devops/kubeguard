@@ -615,3 +615,168 @@ pub async fn api_approve_remediation(
 
     (StatusCode::OK, Json(out)).into_response()
 }
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SilenceIncidentRequest {
+    /// Duration in seconds (None = permanent until manually unsilenced).
+    pub duration_seconds: Option<i64>,
+    pub reason: Option<String>,
+}
+
+/// Apply active (non-expired) silences onto a snapshot's incidents and recompute Health Score.
+pub fn apply_silences_to_snapshot(
+    snapshot: &mut crate::models::MonitorSnapshot,
+    silences: &std::collections::HashMap<String, crate::models::IncidentSilence>,
+) {
+    let now = Utc::now();
+    for inc in &mut snapshot.incidents {
+        if let Some(rule) = silences.get(&inc.fingerprint) {
+            let expired = rule
+                .silenced_until
+                .as_deref()
+                .and_then(|ts| chrono::DateTime::parse_from_rfc3339(ts).ok())
+                .map(|dt| dt.with_timezone(&Utc) <= now)
+                .unwrap_or(false);
+            if !expired {
+                inc.silenced = true;
+                inc.silenced_until = rule.silenced_until.clone();
+                continue;
+            }
+        }
+        inc.silenced = false;
+        inc.silenced_until = None;
+    }
+    snapshot.health_score = crate::collectors::hygiene::compute_health_score(snapshot);
+}
+
+async fn republish_snapshot_with_silences(state: &AppState) {
+    let silences = state.silences.read().await.clone();
+    let current = state.snapshot.read().await.clone();
+    let mut updated = (*current).clone();
+    apply_silences_to_snapshot(&mut updated, &silences);
+    let shared = std::sync::Arc::new(updated);
+    let serialized =
+        std::sync::Arc::new(serde_json::to_string(&*shared).unwrap_or_else(|_| "{}".to_string()));
+    {
+        let mut guard = state.snapshot.write().await;
+        *guard = shared.clone();
+    }
+    {
+        let mut json_guard = state.snapshot_json.write().await;
+        *json_guard = (shared.clone(), serialized);
+    }
+    let _ = state.updates_tx.send(shared);
+}
+
+pub async fn api_list_silences(State(state): State<AppState>) -> impl IntoResponse {
+    let now = Utc::now();
+    let guard = state.silences.read().await;
+    let active: Vec<crate::models::IncidentSilence> = guard
+        .values()
+        .filter(|s| {
+            s.silenced_until
+                .as_deref()
+                .and_then(|ts| chrono::DateTime::parse_from_rfc3339(ts).ok())
+                .map(|dt| dt.with_timezone(&Utc) > now)
+                .unwrap_or(true)
+        })
+        .cloned()
+        .collect();
+    Json(active)
+}
+
+pub async fn api_silence_incident(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    Json(req): Json<SilenceIncidentRequest>,
+) -> impl IntoResponse {
+    let snap = state.snapshot.read().await.clone();
+    let Some(inc) = snap
+        .incidents
+        .iter()
+        .find(|i| i.id == id || i.fingerprint == id)
+        .cloned()
+    else {
+        return (
+            StatusCode::NOT_FOUND,
+            Json(serde_json::json!({ "error": format!("Incident '{id}' not found") })),
+        )
+            .into_response();
+    };
+
+    let now = Utc::now();
+    let silenced_until = req
+        .duration_seconds
+        .filter(|d| *d > 0)
+        .map(|secs| (now + chrono::Duration::seconds(secs.min(365 * 86_400))).to_rfc3339());
+
+    let rule = crate::models::IncidentSilence {
+        fingerprint: inc.fingerprint.clone(),
+        incident_title: Some(inc.title.clone()),
+        silenced_until,
+        reason: req
+            .reason
+            .map(|r| r.trim().to_string())
+            .filter(|r| !r.is_empty()),
+        created_at: now.to_rfc3339(),
+    };
+
+    {
+        let mut guard = state.silences.write().await;
+        guard.insert(inc.fingerprint.clone(), rule.clone());
+    }
+    republish_snapshot_with_silences(&state).await;
+
+    info!(
+        audit = "incident_silenced",
+        id = %inc.id,
+        fingerprint = %inc.fingerprint,
+        silenced_until = ?rule.silenced_until,
+        "Silenced incident"
+    );
+
+    (StatusCode::OK, Json(rule)).into_response()
+}
+
+pub async fn api_unsilence_incident(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+) -> impl IntoResponse {
+    let snap = state.snapshot.read().await.clone();
+    let fp = snap
+        .incidents
+        .iter()
+        .find(|i| i.id == id || i.fingerprint == id)
+        .map(|i| i.fingerprint.clone())
+        .unwrap_or_else(|| id.clone());
+
+    let removed = {
+        let mut guard = state.silences.write().await;
+        guard.remove(&fp).is_some()
+    };
+    republish_snapshot_with_silences(&state).await;
+
+    (
+        StatusCode::OK,
+        Json(serde_json::json!({ "unsilenced": removed, "fingerprint": fp })),
+    )
+        .into_response()
+}
+
+pub async fn api_delete_silence_by_fingerprint(
+    State(state): State<AppState>,
+    Path(fingerprint): Path<String>,
+) -> impl IntoResponse {
+    let removed = {
+        let mut guard = state.silences.write().await;
+        guard.remove(&fingerprint).is_some()
+    };
+    republish_snapshot_with_silences(&state).await;
+
+    (
+        StatusCode::OK,
+        Json(serde_json::json!({ "unsilenced": removed, "fingerprint": fingerprint })),
+    )
+        .into_response()
+}

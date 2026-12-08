@@ -178,6 +178,8 @@ pub fn analyze_snapshot(
             alternative_hypotheses: eval.alternative_hypotheses,
             timeline,
             fingerprint: fp,
+            silenced: false,
+            silenced_until: None,
         });
     }
 

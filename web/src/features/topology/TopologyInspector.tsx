@@ -1,4 +1,4 @@
-import { useState } from 'react'
+import { useEffect, useState } from 'react'
 import { Link } from 'react-router-dom'
 import {
   AlertTriangle,
@@ -12,6 +12,11 @@ import {
   X,
 } from 'lucide-react'
 import { requestRemediation } from '../../api/client'
+import {
+  ResourceEventsTab,
+  ResourceYamlTab,
+  ScaleWorkloadControl,
+} from '../../components/ResourceInspectTabs'
 import { StatusBadge } from '../../components/StatusBadge'
 import { useToast } from '../../components/ToastProvider'
 import type { MonitorSnapshot, RemediationAction, TopologyNode } from '../../types'
@@ -38,8 +43,14 @@ export function TopologyInspector({
   onClose,
 }: TopologyInspectorProps) {
   const { pushToast } = useToast()
+  const [tab, setTab] = useState<'overview' | 'events' | 'yaml'>('overview')
   const [confirmAction, setConfirmAction] = useState<RemediationAction | null>(null)
   const [submitting, setSubmitting] = useState(false)
+
+  useEffect(() => {
+    setTab('overview')
+    setConfirmAction(null)
+  }, [node.id])
 
   const nodeMap = new Map(allVisibleNodes.map((n) => [n.id, n]))
   const upstreamNodes = blast
@@ -165,9 +176,33 @@ export function TopologyInspector({
         </button>
       </div>
 
+      {/* Tabs */}
+      <div className="px-4 border-b border-zinc-200 dark:border-zinc-800 flex items-center gap-4 text-xs font-mono">
+        {(['overview', 'events', 'yaml'] as const).map((t) => (
+          <button
+            key={t}
+            type="button"
+            onClick={() => setTab(t)}
+            className={`py-2 border-b-2 capitalize transition-colors ${
+              tab === t
+                ? 'border-sky-500 text-sky-600 dark:text-sky-400 font-medium'
+                : 'border-transparent text-zinc-500 hover:text-zinc-800 dark:hover:text-zinc-200'
+            }`}
+          >
+            {t === 'yaml' ? 'YAML' : t}
+          </button>
+        ))}
+      </div>
+
       {/* Scrollable Body */}
       <div className="flex-1 overflow-y-auto p-4 space-y-4 text-xs">
-        {/* Quick Actions */}
+        {tab === 'events' ? (
+          <ResourceEventsTab kind={node.kind} namespace={node.namespace} name={node.name} />
+        ) : tab === 'yaml' ? (
+          <ResourceYamlTab kind={node.kind} namespace={node.namespace} name={node.name} />
+        ) : (
+          <>
+            {/* Quick Actions */}
         <div className="space-y-2">
           <div className="text-[10px] font-mono uppercase tracking-wider text-zinc-400 dark:text-zinc-500">
             Quick Actions
@@ -271,6 +306,16 @@ export function TopologyInspector({
               )}
             </div>
           )}
+
+          {workloadDetail && (
+            <ScaleWorkloadControl
+              kind={node.kind}
+              namespace={node.namespace}
+              name={node.name}
+              currentDesired={workloadDetail.desired}
+              incidentRef={relatedIncident?.id}
+            />
+          )}
         </div>
 
         {/* Live Resource Details */}
@@ -286,6 +331,10 @@ export function TopologyInspector({
                   <DetailRow label="Ready" value={podDetail.ready} />
                   <DetailRow label="Restarts" value={String(podDetail.restarts)} />
                   <DetailRow label="Node" value={podDetail.nodeName ?? 'unscheduled'} />
+                  {podDetail.cpuUsage && <DetailRow label="CPU Usage" value={podDetail.cpuUsage} />}
+                  {podDetail.memoryUsage && (
+                    <DetailRow label="Mem Usage" value={podDetail.memoryUsage} />
+                  )}
                   <DetailRow label="Containers" value={podDetail.containers.join(', ') || '-'} />
                   {podDetail.issue && <DetailRow label="Issue" value={podDetail.issue} alert />}
                 </>
@@ -315,6 +364,13 @@ export function TopologyInspector({
                     label="Backends"
                     value={ingressDetail.backendServices.join(', ') || '-'}
                   />
+                  {ingressDetail.probeStatus !== undefined && (
+                    <DetailRow
+                      label="HTTP Probe"
+                      value={`HTTP ${ingressDetail.probeStatus} (${ingressDetail.probeLatencyMs ?? 0}ms)`}
+                      alert={ingressDetail.probeOk === false}
+                    />
+                  )}
                   {ingressDetail.issue && (
                     <DetailRow label="Issue" value={ingressDetail.issue} alert />
                   )}
@@ -424,6 +480,8 @@ export function TopologyInspector({
             )}
           </div>
         </div>
+          </>
+        )}
       </div>
     </aside>
   )

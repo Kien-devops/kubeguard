@@ -378,10 +378,178 @@ pub fn collect_hygiene(
     findings
 }
 
-/// Compute an overall 0..=100 cluster health score from incidents, node readiness, and hygiene.
+/// HA Placement, SPOF, and Node Resource Imbalance audit tailored for multi-node clusters.
+pub fn collect_ha_hygiene(
+    workloads: &[crate::models::WorkloadSummary],
+    pods: &[crate::models::PodSummary],
+    ingresses: &[crate::models::IngressSummary],
+    nodes: &[crate::models::NodeSummary],
+    replicaset_owners: &std::collections::HashMap<(String, String), String>,
+    configured_namespaces: &[String],
+) -> Vec<HygieneFinding> {
+    let mut findings = Vec::new();
+    let ready_nodes: Vec<&crate::models::NodeSummary> =
+        nodes.iter().filter(|n| n.ready).collect();
+    if ready_nodes.len() < 2 {
+        return findings;
+    }
+
+    // Map (ns, workload_name) -> list of distinct nodes hosting its running pods
+    let mut workload_pod_nodes: std::collections::HashMap<(String, String), Vec<String>> =
+        std::collections::HashMap::new();
+    for pod in pods {
+        if pod.phase != "Running" {
+            continue;
+        }
+        let Some(node_name) = pod.node_name.as_ref() else {
+            continue;
+        };
+        let owner_wl = match (pod.owner_kind.as_deref(), pod.owner_name.as_deref()) {
+            (Some("ReplicaSet"), Some(rs_name)) => replicaset_owners
+                .get(&(pod.namespace.clone(), rs_name.to_string()))
+                .cloned(),
+            (Some("StatefulSet"), Some(sts_name)) => Some(sts_name.to_string()),
+            _ => None,
+        };
+        if let Some(wl_name) = owner_wl {
+            workload_pod_nodes
+                .entry((pod.namespace.clone(), wl_name))
+                .or_default()
+                .push(node_name.clone());
+        }
+    }
+
+    let ingress_namespaces: HashSet<&str> = ingresses.iter().map(|i| i.namespace.as_str()).collect();
+
+    for wl in workloads {
+        if !namespace_selected(&wl.namespace, configured_namespaces) {
+            continue;
+        }
+        if wl.kind != "Deployment" && wl.kind != "StatefulSet" {
+            continue;
+        }
+
+        // 1. Colocated replicas: >=2 running pods all on 1 single node
+        if let Some(pod_nodes) = workload_pod_nodes.get(&(wl.namespace.clone(), wl.name.clone())) {
+            let distinct_nodes: HashSet<&str> = pod_nodes.iter().map(String::as_str).collect();
+            if pod_nodes.len() >= 2 && distinct_nodes.len() == 1 {
+                let single_node = distinct_nodes.into_iter().next().unwrap_or("unknown");
+                findings.push(HygieneFinding {
+                    id: format!(
+                        "hyg-{}",
+                        &compute_fingerprint(&["ha-colocated", &wl.namespace, &wl.name])[..10]
+                    ),
+                    category: HygieneCategory::BestPractice,
+                    severity: ErrorSeverity::Warning,
+                    resource_kind: wl.kind.clone(),
+                    namespace: Some(wl.namespace.clone()),
+                    resource_name: wl.name.clone(),
+                    issue: format!(
+                        "HA risk: all {} running pods are colocated on single node '{}'",
+                        pod_nodes.len(),
+                        single_node
+                    ),
+                    recommendation:
+                        "Add topologySpreadConstraints (kubernetes.io/hostname) or podAntiAffinity to spread replicas across worker nodes"
+                            .to_string(),
+                    suggested_command: Some(format!(
+                        "kubectl get pods -n {} -o wide | grep {}",
+                        wl.namespace, wl.name
+                    )),
+                });
+            }
+        }
+
+        // 2. SPOF: critical ingress/DNS controller or ingress-namespace workload with desired == 1
+        let is_critical_spof = wl.name.contains("traefik")
+            || wl.name.contains("coredns")
+            || wl.name.contains("ingress")
+            || (!is_system_ns(&wl.namespace) && ingress_namespaces.contains(wl.namespace.as_str()));
+        if is_critical_spof && wl.desired == 1 {
+            findings.push(HygieneFinding {
+                id: format!(
+                    "hyg-{}",
+                    &compute_fingerprint(&["ha-spof", &wl.namespace, &wl.name])[..10]
+                ),
+                category: HygieneCategory::BestPractice,
+                severity: ErrorSeverity::Warning,
+                resource_kind: wl.kind.clone(),
+                namespace: Some(wl.namespace.clone()),
+                resource_name: wl.name.clone(),
+                issue: "Single replica (SPOF) on multi-node cluster".to_string(),
+                recommendation:
+                    "Scale to >= 2 replicas with hostname topology spread for worker-node failover"
+                        .to_string(),
+                suggested_command: Some(format!(
+                    "kubectl scale {} {} -n {} --replicas=2",
+                    wl.kind.to_lowercase(),
+                    wl.name,
+                    wl.namespace
+                )),
+            });
+        }
+    }
+
+    // 3. Node Memory Imbalance detection (>= 25% spread between highest & lowest node)
+    let mut mem_pcts: Vec<(&str, f64)> = Vec::new();
+    for n in &ready_nodes {
+        if let (Some(used_s), Some(alloc_s)) = (n.memory_usage.as_deref(), Some(n.memory_allocatable.as_str())) {
+            if let (Some(used), Some(alloc)) = (parse_mem_bytes_hygiene(used_s), parse_mem_bytes_hygiene(alloc_s)) {
+                if alloc > 0 {
+                    mem_pcts.push((n.name.as_str(), (used as f64 / alloc as f64) * 100.0));
+                }
+            }
+        }
+    }
+    if mem_pcts.len() >= 2 {
+        mem_pcts.sort_by(|a, b| a.1.partial_cmp(&b.1).unwrap_or(std::cmp::Ordering::Equal));
+        let (min_node, min_pct) = mem_pcts[0];
+        let (max_node, max_pct) = mem_pcts[mem_pcts.len() - 1];
+        if max_pct - min_pct >= 25.0 {
+            findings.push(HygieneFinding {
+                id: format!("hyg-{}", &compute_fingerprint(&["node-imbalance", max_node])[..10]),
+                category: HygieneCategory::BestPractice,
+                severity: ErrorSeverity::Warning,
+                resource_kind: "Node".to_string(),
+                namespace: None,
+                resource_name: max_node.to_string(),
+                issue: format!(
+                    "Node memory imbalance: {} at {:.0}% vs {} at {:.0}%",
+                    max_node, max_pct, min_node, min_pct
+                ),
+                recommendation:
+                    "Rebalance workloads (rollout restart or add topologySpreadConstraints) to distribute memory across workers"
+                        .to_string(),
+                suggested_command: Some("kubectl top nodes && kubectl get pods -A -o wide".to_string()),
+            });
+        }
+    }
+
+    findings
+}
+
+fn parse_mem_bytes_hygiene(raw: &str) -> Option<u64> {
+    let s = raw.trim();
+    if let Some(v) = s.strip_suffix("Ki") {
+        v.parse::<u64>().ok().map(|n| n.saturating_mul(1024))
+    } else if let Some(v) = s.strip_suffix("Mi") {
+        v.parse::<u64>().ok().map(|n| n.saturating_mul(1024 * 1024))
+    } else if let Some(v) = s.strip_suffix("Gi") {
+        v.parse::<u64>()
+            .ok()
+            .map(|n| n.saturating_mul(1024 * 1024 * 1024))
+    } else {
+        s.parse::<u64>().ok()
+    }
+}
+
+/// Compute an overall 0..=100 cluster health score from active (non-silenced) incidents, node readiness, and hygiene.
 pub fn compute_health_score(snapshot: &MonitorSnapshot) -> i32 {
     let mut score: i32 = 100;
     for inc in &snapshot.incidents {
+        if inc.silenced {
+            continue;
+        }
         match inc.severity {
             ErrorSeverity::Critical => score -= 12,
             ErrorSeverity::Warning => score -= 5,

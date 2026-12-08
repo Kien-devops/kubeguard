@@ -3,19 +3,25 @@ import {
   ErrorEventSchema,
   HealthResponseSchema,
   IncidentRecordSchema,
+  IncidentSilenceSchema,
   MonitorSnapshotSchema,
+  NotificationTestResponseSchema,
   PodLogsResponseSchema,
   PoliciesResponseSchema,
   RemediationRecordSchema,
+  ResourceYamlResponseSchema,
 } from '../schemas/api'
 import type {
   HealthResponse,
   IncidentRecord,
+  IncidentSilence,
   MonitorSnapshot,
+  NotificationTestResponse,
   PodLogsResponse,
   PoliciesResponse,
   RemediationAction,
   RemediationRecord,
+  ResourceYamlResponse,
   ErrorEvent,
 } from '../types'
 
@@ -139,6 +145,7 @@ export function requestRemediation(payload: {
   targetKind: string
   targetNamespace?: string
   targetName: string
+  replicas?: number
   reason: string
   incidentRef?: string
 }): Promise<RemediationRecord> {
@@ -146,6 +153,47 @@ export function requestRemediation(payload: {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify(payload),
+  })
+}
+
+export function fetchResourceYaml(params: {
+  kind: string
+  namespace?: string
+  name: string
+}): Promise<ResourceYamlResponse> {
+  const q = new URLSearchParams()
+  q.set('kind', params.kind)
+  if (params.namespace) q.set('namespace', params.namespace)
+  q.set('name', params.name)
+  return fetchJson(`/api/resource/yaml?${q.toString()}`, ResourceYamlResponseSchema)
+}
+
+export function fetchSilences(): Promise<IncidentSilence[]> {
+  return fetchJson('/api/silences', z.array(IncidentSilenceSchema))
+}
+
+export function silenceIncident(
+  id: string,
+  payload: { durationSeconds?: number; reason?: string },
+): Promise<IncidentSilence> {
+  return fetchJson(`/api/incidents/${encodeURIComponent(id)}/silence`, IncidentSilenceSchema, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(payload),
+  })
+}
+
+export function unsilenceIncident(id: string): Promise<{ unsilenced: boolean; fingerprint: string }> {
+  return fetchJson(
+    `/api/incidents/${encodeURIComponent(id)}/silence`,
+    z.object({ unsilenced: z.boolean(), fingerprint: z.string() }),
+    { method: 'DELETE' },
+  )
+}
+
+export function testNotifications(): Promise<NotificationTestResponse> {
+  return fetchJson('/api/notifications/test', NotificationTestResponseSchema, {
+    method: 'POST',
   })
 }
 

@@ -2,6 +2,11 @@ import { useEffect, useState, type ReactNode } from 'react'
 import { Link } from 'react-router-dom'
 import { Copy, FileText, GitBranch, RotateCw, Trash2, X } from 'lucide-react'
 import { requestRemediation } from '../api/client'
+import {
+  ResourceEventsTab,
+  ResourceYamlTab,
+  ScaleWorkloadControl,
+} from './ResourceInspectTabs'
 import { StatusBadge } from './StatusBadge'
 import { useToast } from './ToastProvider'
 import type { RemediationAction } from '../types'
@@ -24,6 +29,8 @@ export interface ResourceDrawerTarget {
   details: ResourceDrawerDetail[]
   canRestart?: boolean
   canDeletePod?: boolean
+  canScale?: boolean
+  currentDesired?: number
   restarts?: number
   extra?: ReactNode
 }
@@ -36,11 +43,13 @@ export function ResourceDrawer({
   onClose: () => void
 }) {
   const { pushToast } = useToast()
+  const [tab, setTab] = useState<'overview' | 'events' | 'yaml'>('overview')
   const [confirmAction, setConfirmAction] = useState<RemediationAction | null>(null)
   const [submitting, setSubmitting] = useState(false)
 
   useEffect(() => {
     setConfirmAction(null)
+    setTab('overview')
   }, [target?.topologyId])
 
   useEffect(() => {
@@ -122,9 +131,41 @@ export function ResourceDrawer({
           </button>
         </div>
 
+        {/* Tabs */}
+        <div className="px-4 border-b border-zinc-200 dark:border-zinc-800 flex items-center gap-4 text-xs font-mono">
+          {(['overview', 'events', 'yaml'] as const).map((t) => (
+            <button
+              key={t}
+              type="button"
+              onClick={() => setTab(t)}
+              className={`py-2 border-b-2 capitalize transition-colors ${
+                tab === t
+                  ? 'border-sky-500 text-sky-600 dark:text-sky-400 font-medium'
+                  : 'border-transparent text-zinc-500 hover:text-zinc-800 dark:hover:text-zinc-200'
+              }`}
+            >
+              {t === 'yaml' ? 'YAML' : t}
+            </button>
+          ))}
+        </div>
+
         {/* Body */}
         <div className="flex-1 overflow-y-auto p-4 space-y-4 text-xs">
-          {/* Quick Actions */}
+          {tab === 'events' ? (
+            <ResourceEventsTab
+              kind={target.kind}
+              namespace={target.namespace}
+              name={target.name}
+            />
+          ) : tab === 'yaml' ? (
+            <ResourceYamlTab
+              kind={target.kind}
+              namespace={target.namespace}
+              name={target.name}
+            />
+          ) : (
+            <>
+              {/* Quick Actions */}
           <div className="space-y-2">
             <div className="text-[10px] font-mono uppercase tracking-wider text-zinc-400">
               Actions
@@ -228,6 +269,14 @@ export function ResourceDrawer({
                 )}
               </div>
             )}
+            {target.canScale && typeof target.currentDesired === 'number' && (
+              <ScaleWorkloadControl
+                kind={target.kind}
+                namespace={target.namespace}
+                name={target.name}
+                currentDesired={target.currentDesired}
+              />
+            )}
           </div>
 
           {/* Details */}
@@ -254,6 +303,8 @@ export function ResourceDrawer({
           </div>
 
           {target.extra}
+            </>
+          )}
         </div>
       </aside>
     </div>

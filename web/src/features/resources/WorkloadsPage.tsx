@@ -43,6 +43,8 @@ export function WorkloadsPage({ snapshot }: { snapshot: MonitorSnapshot }) {
       topologyId: `${w.kind}:${w.namespace}/${w.name}`,
       topologyPreset: 'traffic',
       canRestart: ['Deployment', 'StatefulSet', 'DaemonSet'].includes(w.kind),
+      canScale: w.kind === 'Deployment' || w.kind === 'StatefulSet',
+      currentDesired: w.desired,
       details: [
         { label: 'Kind', value: w.kind },
         { label: 'Namespace', value: w.namespace },
@@ -68,6 +70,8 @@ export function WorkloadsPage({ snapshot }: { snapshot: MonitorSnapshot }) {
         { label: 'Ready', value: p.ready },
         { label: 'Restarts', value: String(p.restarts), alert: p.restarts > 0 },
         { label: 'Node', value: p.nodeName ?? 'unscheduled' },
+        ...(p.cpuUsage ? [{ label: 'CPU Usage', value: p.cpuUsage }] : []),
+        ...(p.memoryUsage ? [{ label: 'Memory Usage', value: p.memoryUsage }] : []),
         { label: 'Owner', value: p.ownerKind && p.ownerName ? `${p.ownerKind}/${p.ownerName}` : '-' },
         { label: 'Containers', value: p.containers.join(', ') || '-' },
         ...(p.initContainers.length > 0
@@ -160,6 +164,8 @@ export function WorkloadsPage({ snapshot }: { snapshot: MonitorSnapshot }) {
             { key: 'node', header: 'Node', render: (p) => <span className="font-mono text-zinc-500">{p.nodeName ?? '-'}</span> },
             { key: 'phase', header: 'Phase', render: (p) => <span className="font-mono">{p.phase}</span> },
             { key: 'ready', header: 'Ready', render: (p) => <span className="font-mono tabular-nums">{p.ready}</span> },
+            { key: 'cpu', header: 'CPU', render: (p) => <span className="font-mono tabular-nums text-zinc-500">{p.cpuUsage ?? '-'}</span> },
+            { key: 'mem', header: 'Mem', render: (p) => <span className="font-mono tabular-nums text-zinc-500">{p.memoryUsage ?? '-'}</span> },
             {
               key: 'restarts',
               header: 'Restarts',
