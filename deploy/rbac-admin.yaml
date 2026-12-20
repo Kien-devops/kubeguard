@@ -1,0 +1,67 @@
+# Optional Opt-In Admin RBAC for KubeGuard Operations Console
+# Apply this ONLY if you set KUBEGUARD_MUTATIONS_ENABLED=true AND configure
+# KUBEGUARD_API_TOKEN. Secrets access is intentionally OMITTED (Zero-Trust).
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: kubeguard-admin-operator
+  labels:
+    app.kubernetes.io/name: kubeguard
+rules:
+  - apiGroups: ["apps"]
+    resources:
+      - deployments
+      - statefulsets
+      - daemonsets
+      - replicasets
+    verbs: ["get", "list", "watch", "create", "update", "patch", "delete"]
+  - apiGroups: ["batch"]
+    resources:
+      - jobs
+      - cronjobs
+    verbs: ["get", "list", "watch", "create", "update", "patch", "delete"]
+  - apiGroups: [""]
+    resources:
+      - pods
+      - services
+      - configmaps
+      - persistentvolumeclaims
+      - namespaces
+    verbs: ["get", "list", "watch", "create", "update", "patch", "delete"]
+  - apiGroups: [""]
+    resources:
+      - pods/exec
+      - pods/eviction
+    verbs: ["create"]
+  - apiGroups: [""]
+    resources:
+      - nodes
+    verbs: ["get", "list", "watch", "patch", "update"]
+  - apiGroups: ["networking.k8s.io"]
+    resources:
+      - ingresses
+    verbs: ["get", "list", "watch", "create", "update", "patch", "delete"]
+  - apiGroups: ["autoscaling"]
+    resources:
+      - horizontalpodautoscalers
+    verbs: ["get", "list", "watch", "create", "update", "patch", "delete"]
+  - apiGroups: ["kubeguard.io"]
+    resources:
+      - remediationruns
+    verbs: ["get", "list", "watch", "create", "update", "patch"]
+# NOTE: "secrets" is explicitly excluded to preserve KubeGuard's zero-secrets posture.
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: kubeguard-admin-operator
+  labels:
+    app.kubernetes.io/name: kubeguard
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: kubeguard-admin-operator
+subjects:
+  - kind: ServiceAccount
+    name: kubeguard
+    namespace: kubeguard-system

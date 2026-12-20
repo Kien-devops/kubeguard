@@ -9,6 +9,7 @@ pub mod lifecycle;
 pub mod mcp;
 pub mod metrics;
 pub mod models;
+pub mod mutations;
 pub mod notify;
 pub mod rca;
 pub mod remediation;

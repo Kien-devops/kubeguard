@@ -1,8 +1,13 @@
 import type { z } from 'zod'
 import type {
   ActiveMonitorInfoSchema,
+  ApplyResourceResultSchema,
   ApprovalStatusSchema,
+  AutoRemediationPolicySchema,
+  BlastRadiusItemSchema,
+  BlastRadiusReportSchema,
   ClusterInfoSchema,
+  DrainNodeResponseSchema,
   ErrorComponentSchema,
   ErrorEventSchema,
   ErrorRecordSchema,
@@ -11,13 +16,20 @@ import type {
   HealthResponseSchema,
   HygieneCategorySchema,
   HygieneFindingSchema,
+  HygieneFixResponseSchema,
+  HygienePruneResponseSchema,
   IncidentPhaseSchema,
   IncidentRecordSchema,
   IncidentSilenceSchema,
   IngressSummarySchema,
   KindCollectionStatusSchema,
+  MetricSamplePointSchema,
+  MetricsHistorySnapshotSchema,
   MonitorSnapshotSchema,
+  MutationAuditEntrySchema,
+  MutationPolicySchema,
   NodeSummarySchema,
+  NodeTaintSummarySchema,
   NotificationTestResponseSchema,
   PodLogsResponseSchema,
   PodSummarySchema,
@@ -36,6 +48,7 @@ import type {
   TopologyEdgeSchema,
   TopologyGraphSchema,
   TopologyNodeSchema,
+  WorkloadRevisionSummarySchema,
   WorkloadSummarySchema,
 } from '../schemas/api'
 
@@ -76,3 +89,16 @@ export type RemediationPhase = z.infer<typeof RemediationPhaseSchema>
 export type RemediationPolicy = z.infer<typeof RemediationPolicySchema>
 export type RemediationRecord = z.infer<typeof RemediationRecordSchema>
 export type PoliciesResponse = z.infer<typeof PoliciesResponseSchema>
+export type NodeTaintSummary = z.infer<typeof NodeTaintSummarySchema>
+export type MutationPolicy = z.infer<typeof MutationPolicySchema>
+export type AutoRemediationPolicy = z.infer<typeof AutoRemediationPolicySchema>
+export type MutationAuditEntry = z.infer<typeof MutationAuditEntrySchema>
+export type ApplyResourceResult = z.infer<typeof ApplyResourceResultSchema>
+export type BlastRadiusItem = z.infer<typeof BlastRadiusItemSchema>
+export type BlastRadiusReport = z.infer<typeof BlastRadiusReportSchema>
+export type MetricSamplePoint = z.infer<typeof MetricSamplePointSchema>
+export type MetricsHistorySnapshot = z.infer<typeof MetricsHistorySnapshotSchema>
+export type WorkloadRevisionSummary = z.infer<typeof WorkloadRevisionSummarySchema>
+export type DrainNodeResponse = z.infer<typeof DrainNodeResponseSchema>
+export type HygieneFixResponse = z.infer<typeof HygieneFixResponseSchema>
+export type HygienePruneResponse = z.infer<typeof HygienePruneResponseSchema>

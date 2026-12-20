@@ -1,5 +1,6 @@
 import { useState, type ReactNode } from 'react'
 import { NavLink, useLocation } from 'react-router-dom'
+import { useQuery } from '@tanstack/react-query'
 import {
   Activity,
   AlertTriangle,
@@ -17,12 +18,15 @@ import {
   Network,
   PanelLeftClose,
   PanelLeftOpen,
+  Plus,
   Settings,
   Shield,
   ShieldCheck,
   Sun,
   X,
 } from 'lucide-react'
+import { fetchPolicies } from '../api/client'
+import { CreateResourceModal } from '../features/mutations/CreateResourceModal'
 import { CommandPalette } from './CommandPalette'
 import { useNamespace } from '../hooks/useNamespace'
 import type { HealthResponse, MonitorSnapshot } from '../types'
@@ -63,6 +67,14 @@ export function AppShell({
   const location = useLocation()
   const { namespace, setNamespace, namespaces } = useNamespace()
   const [mobileOpen, setMobileOpen] = useState(false)
+  const [createOpen, setCreateOpen] = useState(false)
+  const { data: policies } = useQuery({
+    queryKey: ['policies'],
+    queryFn: fetchPolicies,
+    staleTime: 15_000,
+  })
+  const mutationsEnabled = Boolean(policies?.mutations?.effectiveEnabled)
+  const killSwitchActive = Boolean(policies?.autoRemediation?.killSwitch)
   const [collapsed, setCollapsed] = useState<boolean>(() => {
     try {
       return localStorage.getItem(SIDEBAR_COLLAPSED_KEY) === 'true'
@@ -358,6 +370,20 @@ export function AppShell({
           </div>
 
           <div className="flex items-center gap-2 shrink-0">
+            {mutationsEnabled && (
+              <button
+                type="button"
+                onClick={() => setCreateOpen(true)}
+                className="inline-flex items-center gap-1 px-2.5 py-1 rounded-md bg-zinc-900 text-white dark:bg-zinc-100 dark:text-zinc-900 hover:opacity-90 text-[11px] font-mono"
+              >
+                <Plus className="w-3.5 h-3.5" /> Create
+              </button>
+            )}
+            {killSwitchActive && (
+              <span className="hidden sm:inline-flex items-center gap-1 px-2 py-0.5 rounded-md border border-red-500/40 bg-red-500/10 text-red-600 dark:text-red-400 text-[10px] font-mono font-semibold">
+                KILL SWITCH
+              </span>
+            )}
             <CommandPalette snapshot={snapshot} />
             {snapshot.status.lastUpdated && (
               <span className="hidden md:inline text-[11px] font-mono tabular-nums text-zinc-500 dark:text-zinc-400">
@@ -384,6 +410,11 @@ export function AppShell({
           {children}
         </main>
       </div>
+      <CreateResourceModal
+        open={createOpen}
+        onClose={() => setCreateOpen(false)}
+        defaultNamespace={namespace !== 'all' ? namespace : 'default'}
+      />
     </div>
   )
 }

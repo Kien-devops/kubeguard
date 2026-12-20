@@ -65,6 +65,7 @@ export function WorkloadsPage({ snapshot }: { snapshot: MonitorSnapshot }) {
       topologyPreset: 'traffic',
       canDeletePod: Boolean(p.issue),
       restarts: p.restarts,
+      containers: p.containers,
       details: [
         { label: 'Phase', value: p.phase },
         { label: 'Ready', value: p.ready },

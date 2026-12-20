@@ -60,7 +60,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 "Connected to Kubernetes API server"
             );
             let state = AppState::new(Some(client.clone()), Some(info), None);
-            let tx = sync::spawn_monitor_loop(
+            let tx = sync::spawn_monitor_loop_with_ops(
                 client,
                 default_ns,
                 state.snapshot.clone(),
@@ -68,6 +68,12 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 state.updates_tx.clone(),
                 state.metrics.clone(),
                 state.silences.clone(),
+                Some(sync::MonitorOpsHooks {
+                    metrics_history: state.metrics_history.clone(),
+                    remediation_policy: state.remediation_policy.clone(),
+                    auto_remediation_policy: state.auto_remediation_policy.clone(),
+                    mutation_audit: state.mutation_audit.clone(),
+                }),
                 state.shutdown_rx.clone(),
             );
             *state.rescan_tx.write().await = Some(tx);
@@ -103,7 +109,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                             *retry_state.k8s_client.write().await = Some(client.clone());
                             *retry_state.cluster_info.write().await = Some(info);
                             *retry_state.last_k8s_error.write().await = None;
-                            let tx = sync::spawn_monitor_loop(
+                            let tx = sync::spawn_monitor_loop_with_ops(
                                 client,
                                 default_ns,
                                 retry_state.snapshot.clone(),
@@ -111,6 +117,12 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                                 retry_state.updates_tx.clone(),
                                 retry_state.metrics.clone(),
                                 retry_state.silences.clone(),
+                                Some(sync::MonitorOpsHooks {
+                                    metrics_history: retry_state.metrics_history.clone(),
+                                    remediation_policy: retry_state.remediation_policy.clone(),
+                                    auto_remediation_policy: retry_state.auto_remediation_policy.clone(),
+                                    mutation_audit: retry_state.mutation_audit.clone(),
+                                }),
                                 retry_state.shutdown_rx.clone(),
                             );
                             *retry_state.rescan_tx.write().await = Some(tx);

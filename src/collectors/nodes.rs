@@ -14,7 +14,7 @@ use crate::{
     crd::{ErrorComponent, ErrorEvent, ErrorSeverity, EvidenceRef, ResourceHealthCount},
     k8s::{retry_k8s, DEFAULT_K8S_REQUEST_TIMEOUT},
     metrics::MetricsRegistry,
-    models::{compute_fingerprint, make_error_id, ErrorRecord, NodeSummary},
+    models::{compute_fingerprint, make_error_id, ErrorRecord, NodeSummary, NodeTaintSummary},
 };
 
 /// Optional node CPU/memory metrics fetched from `metrics.k8s.io/v1beta1`.
@@ -197,6 +197,26 @@ pub fn collect_nodes(
         let cap = status.and_then(|s| s.capacity.as_ref());
         let alloc = status.and_then(|s| s.allocatable.as_ref());
         let (cpu_usage, memory_usage) = node_metrics.get(&name).cloned().unwrap_or((None, None));
+        let unschedulable = node
+            .spec
+            .as_ref()
+            .and_then(|s| s.unschedulable)
+            .unwrap_or(false);
+        let labels = node.metadata.labels.clone().unwrap_or_default();
+        let taints = node
+            .spec
+            .as_ref()
+            .and_then(|s| s.taints.as_ref())
+            .map(|list| {
+                list.iter()
+                    .map(|t| NodeTaintSummary {
+                        key: t.key.clone(),
+                        value: t.value.clone(),
+                        effect: t.effect.clone(),
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
 
         summaries.push(NodeSummary {
             name,
@@ -220,6 +240,9 @@ pub fn collect_nodes(
                 .unwrap_or_else(|| "-".to_string()),
             cpu_usage,
             memory_usage,
+            unschedulable,
+            labels,
+            taints,
         });
     }
 

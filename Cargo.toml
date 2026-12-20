@@ -6,11 +6,11 @@ description = "KubeGuard - Kubernetes System Monitor & Error Extractor"
 license = "Apache-2.0"
 
 [dependencies]
-axum = "0.7"
+axum = { version = "0.7", features = ["ws"] }
 chrono = { version = "0.4", features = ["serde"] }
 futures = "0.3"
 k8s-openapi = { version = "0.24", features = ["v1_31"] }
-kube = { version = "0.98", features = ["runtime", "derive", "client", "rustls-tls"] }
+kube = { version = "0.98", features = ["runtime", "derive", "client", "rustls-tls", "ws"] }
 mime_guess = "2"
 regex = "1"
 reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }

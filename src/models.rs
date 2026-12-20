@@ -1,3 +1,5 @@
+use std::collections::{BTreeMap, HashMap};
+
 use serde::{Deserialize, Serialize};
 
 use crate::crd::{
@@ -271,6 +273,16 @@ pub struct KindCollectionStatus {
     pub error: Option<String>,
 }
 
+/// Summary of a Kubernetes node taint.
+#[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct NodeTaintSummary {
+    pub key: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub value: Option<String>,
+    pub effect: String,
+}
+
 /// Node summary for Component Explorer & Overview.
 #[derive(Clone, Debug, Default, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -286,6 +298,12 @@ pub struct NodeSummary {
     pub cpu_usage: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub memory_usage: Option<String>,
+    #[serde(default)]
+    pub unschedulable: bool,
+    #[serde(default)]
+    pub labels: BTreeMap<String, String>,
+    #[serde(default)]
+    pub taints: Vec<NodeTaintSummary>,
 }
 
 /// Pod summary for Component Explorer & RCA.
@@ -443,6 +461,114 @@ pub struct RemediationRecord {
     pub message: Option<String>,
     #[serde(default)]
     pub audit_log: Vec<String>,
+}
+
+/// Policy controlling infrastructure CRUD mutations and Web Pod Exec.
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct MutationPolicy {
+    pub enabled: bool,
+    pub token_configured: bool,
+    pub allow_unauthenticated: bool,
+    pub effective_enabled: bool,
+    pub protected_namespaces: Vec<String>,
+    pub exec_enabled: bool,
+}
+
+impl Default for MutationPolicy {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            token_configured: false,
+            allow_unauthenticated: false,
+            effective_enabled: false,
+            protected_namespaces: vec![
+                "kube-system".to_string(),
+                "kube-public".to_string(),
+                "kube-node-lease".to_string(),
+                "kubeguard-system".to_string(),
+            ],
+            exec_enabled: false,
+        }
+    }
+}
+
+/// Policy controlling bounded, kill-switch-protected auto-remediation.
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct AutoRemediationPolicy {
+    pub enabled: bool,
+    pub kill_switch: bool,
+    pub allowed_namespaces: Vec<String>,
+    pub allowed_rules: Vec<String>,
+    pub cooldown_seconds: u64,
+    pub max_actions_per_hour: usize,
+}
+
+impl Default for AutoRemediationPolicy {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            kill_switch: false,
+            allowed_namespaces: Vec::new(),
+            allowed_rules: vec![
+                "delete_evicted_pod".to_string(),
+                "restart_crashloop_workload".to_string(),
+            ],
+            cooldown_seconds: 300,
+            max_actions_per_hour: 10,
+        }
+    }
+}
+
+/// Audit trail record for any mutation, dry-run preview, exec, node lifecycle, or hygiene fix.
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct MutationAuditEntry {
+    pub id: String,
+    pub timestamp: String,
+    pub action: String,
+    pub kind: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub namespace: Option<String>,
+    pub name: String,
+    pub dry_run: bool,
+    pub status: String,
+    pub summary: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub diff_preview: Option<String>,
+}
+
+/// Single CPU/memory time-series sample point for sparklines.
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct MetricSamplePoint {
+    pub timestamp: String,
+    pub cpu_millicores: u64,
+    pub memory_bytes: u64,
+}
+
+/// Bounded in-memory metrics history snapshot exposed to the UI.
+#[derive(Clone, Debug, Default, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MetricsHistorySnapshot {
+    pub nodes: HashMap<String, Vec<MetricSamplePoint>>,
+    pub pods: HashMap<String, Vec<MetricSamplePoint>>,
+}
+
+/// Summary of a Deployment ReplicaSet revision for rollback.
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct WorkloadRevisionSummary {
+    pub revision: i64,
+    pub replica_set: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub created_at: Option<String>,
+    #[serde(default)]
+    pub images: Vec<String>,
+    pub replicas: i32,
+    pub ready_replicas: i32,
+    pub current: bool,
 }
 
 /// Category of a cluster hygiene / best-practice finding.

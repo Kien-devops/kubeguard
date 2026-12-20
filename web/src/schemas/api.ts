@@ -175,6 +175,12 @@ export const SystemMonitorStatusSchema = z.object({
   lastUpdated: z.string().optional(),
 })
 
+export const NodeTaintSummarySchema = z.object({
+  key: z.string(),
+  value: z.string().optional(),
+  effect: z.string(),
+})
+
 export const NodeSummarySchema = z.object({
   name: z.string(),
   ready: z.boolean(),
@@ -185,6 +191,9 @@ export const NodeSummarySchema = z.object({
   memoryAllocatable: z.string(),
   cpuUsage: z.string().optional(),
   memoryUsage: z.string().optional(),
+  unschedulable: z.boolean().default(false),
+  labels: z.record(z.string(), z.string()).default({}),
+  taints: z.array(NodeTaintSummarySchema).default([]),
 })
 
 export const PodSummarySchema = z.object({
@@ -371,8 +380,116 @@ export const RemediationRecordSchema = z.object({
   auditLog: z.array(z.string()).default([]),
 })
 
+export const MutationPolicySchema = z.object({
+  enabled: z.boolean(),
+  tokenConfigured: z.boolean(),
+  allowUnauthenticated: z.boolean(),
+  effectiveEnabled: z.boolean(),
+  protectedNamespaces: z.array(z.string()).default([]),
+  execEnabled: z.boolean().default(false),
+})
+
+export const AutoRemediationPolicySchema = z.object({
+  enabled: z.boolean(),
+  killSwitch: z.boolean(),
+  allowedNamespaces: z.array(z.string()).default([]),
+  allowedRules: z.array(z.string()).default([]),
+  cooldownSeconds: z.number(),
+  maxActionsPerHour: z.number(),
+})
+
+export const MutationAuditEntrySchema = z.object({
+  id: z.string(),
+  timestamp: z.string(),
+  action: z.string(),
+  kind: z.string(),
+  namespace: z.string().optional(),
+  name: z.string(),
+  dryRun: z.boolean(),
+  status: z.string(),
+  summary: z.string(),
+  diffPreview: z.string().optional(),
+})
+
+export const ApplyResourceResultSchema = z.object({
+  kind: z.string(),
+  namespace: z.string().optional(),
+  name: z.string(),
+  action: z.string(),
+  dryRun: z.boolean(),
+  diff: z.string(),
+  resourceVersion: z.string().optional(),
+})
+
+export const BlastRadiusItemSchema = z.object({
+  id: z.string(),
+  kind: z.string(),
+  namespace: z.string().optional(),
+  name: z.string(),
+  relation: z.string(),
+  direction: z.string(),
+  depth: z.number(),
+})
+
+export const BlastRadiusReportSchema = z.object({
+  targetId: z.string(),
+  kind: z.string(),
+  namespace: z.string().optional(),
+  name: z.string(),
+  impacted: z.array(BlastRadiusItemSchema).default([]),
+  warnings: z.array(z.string()).default([]),
+})
+
+export const MetricSamplePointSchema = z.object({
+  timestamp: z.string(),
+  cpuMillicores: z.number(),
+  memoryBytes: z.number(),
+})
+
+export const MetricsHistorySnapshotSchema = z.object({
+  nodes: z.record(z.string(), z.array(MetricSamplePointSchema)).default({}),
+  pods: z.record(z.string(), z.array(MetricSamplePointSchema)).default({}),
+})
+
+export const WorkloadRevisionSummarySchema = z.object({
+  revision: z.number(),
+  replicaSet: z.string(),
+  createdAt: z.string().optional(),
+  images: z.array(z.string()).default([]),
+  replicas: z.number(),
+  readyReplicas: z.number(),
+  current: z.boolean(),
+})
+
+export const DrainNodeResponseSchema = z.object({
+  node: z.string(),
+  dryRun: z.boolean(),
+  cordoned: z.boolean(),
+  evicted: z.array(z.string()).default([]),
+  skipped: z.array(z.string()).default([]),
+  errors: z.array(z.string()).default([]),
+})
+
+export const HygieneFixResponseSchema = z.object({
+  ok: z.boolean(),
+  dryRun: z.boolean(),
+  action: z.string(),
+  summary: z.string(),
+  diff: z.string().default(''),
+})
+
+export const HygienePruneResponseSchema = z.object({
+  target: z.string(),
+  dryRun: z.boolean(),
+  matched: z.array(z.string()).default([]),
+  deleted: z.array(z.string()).default([]),
+  errors: z.array(z.string()).default([]),
+})
+
 export const PoliciesResponseSchema = z.object({
   remediation: RemediationPolicySchema,
+  mutations: MutationPolicySchema.optional(),
+  autoRemediation: AutoRemediationPolicySchema.optional(),
   activeMonitor: ActiveMonitorInfoSchema.optional(),
   notifications: NotificationChannelSummarySchema.optional(),
 })

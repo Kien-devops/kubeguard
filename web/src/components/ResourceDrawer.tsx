@@ -1,8 +1,13 @@
 import { useEffect, useState, type ReactNode } from 'react'
 import { Link } from 'react-router-dom'
-import { Copy, FileText, GitBranch, RotateCw, Trash2, X } from 'lucide-react'
-import { requestRemediation } from '../api/client'
+import { useQuery } from '@tanstack/react-query'
+import { Copy, Edit3, FileText, GitBranch, RotateCw, TerminalSquare, Trash2, X } from 'lucide-react'
+import { fetchPolicies, requestRemediation } from '../api/client'
+import { PodTerminalModal } from '../features/exec/PodTerminalModal'
+import { DeleteResourceModal } from '../features/mutations/DeleteResourceModal'
+import { QuickEditModal } from '../features/mutations/QuickEditModal'
 import {
+  DeploymentRevisionsTab,
   ResourceEventsTab,
   ResourceYamlTab,
   ScaleWorkloadControl,
@@ -32,6 +37,7 @@ export interface ResourceDrawerTarget {
   canScale?: boolean
   currentDesired?: number
   restarts?: number
+  containers?: string[]
   extra?: ReactNode
 }
 
@@ -43,9 +49,20 @@ export function ResourceDrawer({
   onClose: () => void
 }) {
   const { pushToast } = useToast()
-  const [tab, setTab] = useState<'overview' | 'events' | 'yaml'>('overview')
+  const [tab, setTab] = useState<'overview' | 'events' | 'yaml' | 'revisions'>('overview')
   const [confirmAction, setConfirmAction] = useState<RemediationAction | null>(null)
   const [submitting, setSubmitting] = useState(false)
+  const [deleteOpen, setDeleteOpen] = useState(false)
+  const [quickEditOpen, setQuickEditOpen] = useState(false)
+  const [terminalOpen, setTerminalOpen] = useState(false)
+
+  const { data: policies } = useQuery({
+    queryKey: ['policies'],
+    queryFn: fetchPolicies,
+    staleTime: 15_000,
+  })
+  const mutationsEnabled = Boolean(policies?.mutations?.effectiveEnabled)
+  const execEnabled = Boolean(policies?.mutations?.execEnabled)
 
   useEffect(() => {
     setConfirmAction(null)
@@ -133,7 +150,12 @@ export function ResourceDrawer({
 
         {/* Tabs */}
         <div className="px-4 border-b border-zinc-200 dark:border-zinc-800 flex items-center gap-4 text-xs font-mono">
-          {(['overview', 'events', 'yaml'] as const).map((t) => (
+          {([
+            'overview',
+            'events',
+            'yaml',
+            ...(target.kind === 'Deployment' && target.namespace ? ['revisions'] : []),
+          ] as Array<'overview' | 'events' | 'yaml' | 'revisions'>).map((t) => (
             <button
               key={t}
               type="button"
@@ -163,6 +185,8 @@ export function ResourceDrawer({
               namespace={target.namespace}
               name={target.name}
             />
+          ) : tab === 'revisions' && target.namespace ? (
+            <DeploymentRevisionsTab namespace={target.namespace} name={target.name} />
           ) : (
             <>
               {/* Quick Actions */}
@@ -215,6 +239,37 @@ export function ResourceDrawer({
                   className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-md border border-zinc-200 dark:border-zinc-800 hover:bg-zinc-100 dark:hover:bg-zinc-800 font-mono text-[11px]"
                 >
                   <Copy className="w-3 h-3" /> exec
+                </button>
+              )}
+
+              {mutationsEnabled && execEnabled && target.kind === 'Pod' && target.namespace && (
+                <button
+                  type="button"
+                  onClick={() => setTerminalOpen(true)}
+                  className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-md border border-emerald-500/40 bg-emerald-500/10 text-emerald-700 dark:text-emerald-300 font-mono text-[11px]"
+                >
+                  <TerminalSquare className="w-3 h-3" /> Shell
+                </button>
+              )}
+
+              {mutationsEnabled &&
+                ['Deployment', 'StatefulSet', 'DaemonSet', 'ConfigMap'].includes(target.kind) && (
+                  <button
+                    type="button"
+                    onClick={() => setQuickEditOpen(true)}
+                    className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-md border border-sky-500/40 bg-sky-500/10 text-sky-700 dark:text-sky-300 font-mono text-[11px]"
+                  >
+                    <Edit3 className="w-3 h-3" /> Quick Edit
+                  </button>
+                )}
+
+              {mutationsEnabled && target.kind !== 'Node' && target.kind !== 'Secret' && (
+                <button
+                  type="button"
+                  onClick={() => setDeleteOpen(true)}
+                  className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-md border border-red-500/40 text-red-600 dark:text-red-400 hover:bg-red-500/10 font-mono text-[11px]"
+                >
+                  <Trash2 className="w-3 h-3" /> Delete
                 </button>
               )}
             </div>
@@ -307,6 +362,30 @@ export function ResourceDrawer({
           )}
         </div>
       </aside>
+      <DeleteResourceModal
+        open={deleteOpen}
+        kind={target.kind}
+        namespace={target.namespace}
+        name={target.name}
+        onClose={() => setDeleteOpen(false)}
+        onDeleted={onClose}
+      />
+      <QuickEditModal
+        open={quickEditOpen}
+        kind={target.kind}
+        namespace={target.namespace}
+        name={target.name}
+        onClose={() => setQuickEditOpen(false)}
+      />
+      {target.kind === 'Pod' && target.namespace && (
+        <PodTerminalModal
+          open={terminalOpen}
+          namespace={target.namespace}
+          podName={target.name}
+          containers={target.containers ?? []}
+          onClose={() => setTerminalOpen(false)}
+        />
+      )}
     </div>
   )
 }

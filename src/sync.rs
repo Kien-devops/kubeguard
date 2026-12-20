@@ -120,6 +120,213 @@ pub fn incident_spec_changed(existing: &IncidentSpec, desired: &IncidentSpec) ->
         || existing.fingerprint != desired.fingerprint
 }
 
+/// Optional runtime hooks for metrics history sampling and kill-switch-gated auto-remediation.
+#[derive(Clone)]
+pub struct MonitorOpsHooks {
+    pub metrics_history: Arc<RwLock<crate::api::MetricsHistoryStore>>,
+    pub remediation_policy: Arc<RwLock<crate::models::RemediationPolicy>>,
+    pub auto_remediation_policy: Arc<RwLock<crate::models::AutoRemediationPolicy>>,
+    pub mutation_audit: Arc<RwLock<std::collections::VecDeque<crate::models::MutationAuditEntry>>>,
+}
+
+/// Sliding-window rate limiter and per-target cooldown tracker for auto-remediation.
+#[derive(Debug, Default)]
+pub struct AutoRemediationLimiter {
+    pub last_target_action: std::collections::HashMap<String, i64>,
+    pub recent_actions: std::collections::VecDeque<i64>,
+}
+
+impl AutoRemediationLimiter {
+    pub fn can_execute(
+        &mut self,
+        target_key: &str,
+        now_epoch: i64,
+        cooldown_seconds: u64,
+        max_per_hour: usize,
+    ) -> bool {
+        let one_hour_ago = now_epoch.saturating_sub(3600);
+        while let Some(&front) = self.recent_actions.front() {
+            if front < one_hour_ago {
+                self.recent_actions.pop_front();
+            } else {
+                break;
+            }
+        }
+        if self.recent_actions.len() >= max_per_hour {
+            return false;
+        }
+        if let Some(&last) = self.last_target_action.get(target_key) {
+            if now_epoch.saturating_sub(last) < cooldown_seconds as i64 {
+                return false;
+            }
+        }
+        true
+    }
+
+    pub fn record(&mut self, target_key: &str, now_epoch: i64) {
+        self.last_target_action
+            .insert(target_key.to_string(), now_epoch);
+        self.recent_actions.push_back(now_epoch);
+    }
+}
+
+async fn evaluate_auto_remediations(
+    client: &Client,
+    snap: &MonitorSnapshot,
+    hooks: &MonitorOpsHooks,
+    limiter: &mut AutoRemediationLimiter,
+) {
+    let rem_enabled = hooks.remediation_policy.read().await.enabled;
+    let auto = hooks.auto_remediation_policy.read().await.clone();
+    if !rem_enabled || !auto.enabled || auto.kill_switch {
+        return;
+    }
+
+    let now_epoch = Utc::now().timestamp();
+    let ns_allowed = |ns: &str| -> bool {
+        if matches!(
+            ns,
+            "kube-system" | "kube-public" | "kube-node-lease" | "kubeguard-system"
+        ) {
+            return false;
+        }
+        auto.allowed_namespaces.is_empty() || auto.allowed_namespaces.iter().any(|a| a == ns)
+    };
+
+    if auto.allowed_rules.iter().any(|r| r == "delete_evicted_pod") {
+        for pod in &snap.pods {
+            let is_evicted = pod
+                .issue
+                .as_deref()
+                .map(|i| i.to_ascii_lowercase().contains("evicted"))
+                .unwrap_or(false)
+                || pod.phase.eq_ignore_ascii_case("Evicted");
+            if !is_evicted || !ns_allowed(&pod.namespace) {
+                continue;
+            }
+            let key = format!("delete_evicted_pod:{}/{}", pod.namespace, pod.name);
+            if !limiter.can_execute(&key, now_epoch, auto.cooldown_seconds, auto.max_actions_per_hour)
+            {
+                continue;
+            }
+            let api: Api<Pod> = Api::namespaced(client.clone(), &pod.namespace);
+            let res = api.delete(&pod.name, &DeleteParams::default()).await;
+            let (status, summary) = match res {
+                Ok(_) => {
+                    limiter.record(&key, now_epoch);
+                    (
+                        "ok",
+                        format!("Auto-remediated: deleted evicted Pod {}/{}", pod.namespace, pod.name),
+                    )
+                }
+                Err(e) => (
+                    "error",
+                    format!("Auto-remediation failed deleting Pod {}/{}: {e}", pod.namespace, pod.name),
+                ),
+            };
+            push_ops_audit(
+                &hooks.mutation_audit,
+                "AutoRemediation",
+                "Pod",
+                Some(&pod.namespace),
+                &pod.name,
+                status,
+                summary,
+            )
+            .await;
+        }
+    }
+
+    if auto
+        .allowed_rules
+        .iter()
+        .any(|r| r == "restart_crashloop_workload")
+    {
+        for w in &snap.workloads {
+            if w.kind != "Deployment" || !ns_allowed(&w.namespace) {
+                continue;
+            }
+            let has_crashloop = snap.pods.iter().any(|p| {
+                p.namespace == w.namespace
+                    && p.owner_name.as_deref().map(|o| o.starts_with(&w.name)).unwrap_or(false)
+                    && p.issue
+                        .as_deref()
+                        .map(|i| i.contains("CrashLoopBackOff"))
+                        .unwrap_or(false)
+            });
+            if !has_crashloop {
+                continue;
+            }
+            let key = format!("restart_crashloop_workload:{}/{}", w.namespace, w.name);
+            if !limiter.can_execute(&key, now_epoch, auto.cooldown_seconds, auto.max_actions_per_hour)
+            {
+                continue;
+            }
+            let record = crate::models::RemediationRecord {
+                id: format!("auto-{now_epoch}"),
+                action: crate::crd::RemediationAction::RestartRollout,
+                target_kind: "Deployment".to_string(),
+                target_namespace: Some(w.namespace.clone()),
+                target_name: w.name.clone(),
+                replicas: None,
+                reason: "Auto-remediation: CrashLoopBackOff detected".to_string(),
+                incident_ref: None,
+                approval_status: crate::crd::ApprovalStatus::Approved,
+                phase: crate::crd::RemediationPhase::Approved,
+                created_at: Utc::now().to_rfc3339(),
+                executed_at: None,
+                message: None,
+                audit_log: Vec::new(),
+            };
+            let res = crate::remediation::execute_cluster_remediation(client, &record).await;
+            let (status, summary) = match res {
+                Ok(msg) => {
+                    limiter.record(&key, now_epoch);
+                    ("ok", format!("Auto-remediated: {msg}"))
+                }
+                Err(e) => ("error", format!("Auto-remediation restart failed: {e}")),
+            };
+            push_ops_audit(
+                &hooks.mutation_audit,
+                "AutoRemediation",
+                "Deployment",
+                Some(&w.namespace),
+                &w.name,
+                status,
+                summary,
+            )
+            .await;
+        }
+    }
+}
+
+async fn push_ops_audit(
+    audit: &Arc<RwLock<std::collections::VecDeque<crate::models::MutationAuditEntry>>>,
+    action: &str,
+    kind: &str,
+    namespace: Option<&str>,
+    name: &str,
+    status: &str,
+    summary: String,
+) {
+    let mut guard = audit.write().await;
+    guard.push_front(crate::models::MutationAuditEntry {
+        id: format!("aud-{}", Utc::now().timestamp_nanos_opt().unwrap_or(0)),
+        timestamp: Utc::now().to_rfc3339(),
+        action: action.to_string(),
+        kind: kind.to_string(),
+        namespace: namespace.map(str::to_string),
+        name: name.to_string(),
+        dry_run: false,
+        status: status.to_string(),
+        summary,
+        diff_preview: None,
+    });
+    while guard.len() > 200 {
+        guard.pop_back();
+    }
+}
+
 /// Spawn Kubernetes watchers and the periodic/event-driven reconciliation loop.
 /// Returns the manual rescan `mpsc::Sender<()>` so API/remediation triggers bypass event cooldown.
 pub fn spawn_monitor_loop(
@@ -130,6 +337,32 @@ pub fn spawn_monitor_loop(
     updates_tx: broadcast::Sender<Arc<MonitorSnapshot>>,
     metrics: MetricsRegistry,
     silences: Arc<RwLock<std::collections::HashMap<String, crate::models::IncidentSilence>>>,
+    shutdown_rx: watch::Receiver<bool>,
+) -> mpsc::Sender<()> {
+    spawn_monitor_loop_with_ops(
+        client,
+        default_namespace,
+        snapshot,
+        snapshot_json,
+        updates_tx,
+        metrics,
+        silences,
+        None,
+        shutdown_rx,
+    )
+}
+
+/// Spawn the monitor loop with optional metrics history and auto-remediation hooks.
+#[allow(clippy::too_many_arguments)]
+pub fn spawn_monitor_loop_with_ops(
+    client: Client,
+    default_namespace: String,
+    snapshot: Arc<RwLock<Arc<MonitorSnapshot>>>,
+    snapshot_json: Arc<RwLock<(Arc<MonitorSnapshot>, Arc<String>)>>,
+    updates_tx: broadcast::Sender<Arc<MonitorSnapshot>>,
+    metrics: MetricsRegistry,
+    silences: Arc<RwLock<std::collections::HashMap<String, crate::models::IncidentSilence>>>,
+    ops_hooks: Option<MonitorOpsHooks>,
     mut shutdown_rx: watch::Receiver<bool>,
 ) -> mpsc::Sender<()> {
     let (manual_tx, mut manual_rx) = mpsc::channel::<()>(16);
@@ -165,6 +398,7 @@ pub fn spawn_monitor_loop(
         let mut scan_interval = Duration::from_secs(30);
         let mut tracker = FindingTracker::new();
         let mut notifier = NotificationDispatcher::from_env();
+        let mut auto_limiter = AutoRemediationLimiter::default();
         let mut last_scan_finished: Option<tokio::time::Instant> = None;
 
         // Best-effort hydration of FindingTracker from existing SystemError CRs on startup
@@ -361,8 +595,21 @@ pub fn spawn_monitor_loop(
                 notifier
                     .notify_incidents(&outcome.snapshot.incidents, &outcome.snapshot.errors)
                     .await;
+                if let Some(hooks) = ops_hooks.as_ref() {
+                    evaluate_auto_remediations(&client, &outcome.snapshot, hooks, &mut auto_limiter)
+                        .await;
+                }
             } else {
                 debug!("Standby replica or shutting down: skipping CRD write reconciliation");
+            }
+
+            if let Some(hooks) = ops_hooks.as_ref() {
+                let ts = Utc::now().to_rfc3339();
+                hooks
+                    .metrics_history
+                    .write()
+                    .await
+                    .record_snapshot(&outcome.snapshot, &ts);
             }
 
             let shared_snapshot = Arc::new(outcome.snapshot);

@@ -1,11 +1,19 @@
 pub mod errors;
 pub mod events;
+pub mod exec;
 pub mod health;
+pub mod hygiene;
 pub mod logs;
+pub mod mutations;
+pub mod nodes;
 pub mod resources;
 pub mod status;
+pub mod workloads;
 
-use std::{collections::HashMap, sync::Arc};
+use std::{
+    collections::{HashMap, VecDeque},
+    sync::Arc,
+};
 
 use axum::{
     extract::{Request, State},
@@ -22,7 +30,10 @@ use tower_http::compression::CompressionLayer;
 use crate::{
     k8s::ClusterConnectionInfo,
     metrics::MetricsRegistry,
-    models::{IncidentSilence, MonitorSnapshot, RemediationPolicy, RemediationRecord},
+    models::{
+        AutoRemediationPolicy, IncidentSilence, MetricSamplePoint, MetricsHistorySnapshot,
+        MonitorSnapshot, MutationAuditEntry, MutationPolicy, RemediationPolicy, RemediationRecord,
+    },
 };
 
 #[derive(RustEmbed)]
@@ -30,6 +41,106 @@ use crate::{
 struct WebAssets;
 
 pub type ClientState = kube::Client;
+
+const MAX_METRIC_POINTS: usize = 30;
+
+/// In-memory ring buffer storing recent CPU/RAM samples per Node and Pod.
+#[derive(Debug, Default)]
+pub struct MetricsHistoryStore {
+    pub nodes: HashMap<String, VecDeque<MetricSamplePoint>>,
+    pub pods: HashMap<String, VecDeque<MetricSamplePoint>>,
+}
+
+impl MetricsHistoryStore {
+    pub fn record_snapshot(&mut self, snap: &MonitorSnapshot, timestamp: &str) {
+        let mut active_nodes = std::collections::HashSet::new();
+        for node in &snap.nodes {
+            active_nodes.insert(node.name.clone());
+            if let (Some(cpu_s), Some(mem_s)) = (node.cpu_usage.as_deref(), node.memory_usage.as_deref()) {
+                let cpu = parse_cpu_millicores(cpu_s);
+                let mem = parse_memory_bytes(mem_s);
+                let buf = self.nodes.entry(node.name.clone()).or_default();
+                buf.push_back(MetricSamplePoint {
+                    timestamp: timestamp.to_string(),
+                    cpu_millicores: cpu,
+                    memory_bytes: mem,
+                });
+                while buf.len() > MAX_METRIC_POINTS {
+                    buf.pop_front();
+                }
+            }
+        }
+        self.nodes.retain(|k, _| active_nodes.contains(k));
+
+        let mut active_pods = std::collections::HashSet::new();
+        for pod in &snap.pods {
+            let key = format!("{}/{}", pod.namespace, pod.name);
+            active_pods.insert(key.clone());
+            if let (Some(cpu_s), Some(mem_s)) = (pod.cpu_usage.as_deref(), pod.memory_usage.as_deref()) {
+                let cpu = parse_cpu_millicores(cpu_s);
+                let mem = parse_memory_bytes(mem_s);
+                let buf = self.pods.entry(key).or_default();
+                buf.push_back(MetricSamplePoint {
+                    timestamp: timestamp.to_string(),
+                    cpu_millicores: cpu,
+                    memory_bytes: mem,
+                });
+                while buf.len() > MAX_METRIC_POINTS {
+                    buf.pop_front();
+                }
+            }
+        }
+        self.pods.retain(|k, _| active_pods.contains(k));
+    }
+
+    pub fn snapshot(&self) -> MetricsHistorySnapshot {
+        MetricsHistorySnapshot {
+            nodes: self
+                .nodes
+                .iter()
+                .map(|(k, v)| (k.clone(), v.iter().cloned().collect()))
+                .collect(),
+            pods: self
+                .pods
+                .iter()
+                .map(|(k, v)| (k.clone(), v.iter().cloned().collect()))
+                .collect(),
+        }
+    }
+}
+
+pub fn parse_cpu_millicores(raw: &str) -> u64 {
+    let s = raw.trim();
+    if let Some(n) = s.strip_suffix('n') {
+        n.parse::<u64>().unwrap_or(0) / 1_000_000
+    } else if let Some(u) = s.strip_suffix('u') {
+        u.parse::<u64>().unwrap_or(0) / 1_000
+    } else if let Some(m) = s.strip_suffix('m') {
+        m.parse::<u64>().unwrap_or(0)
+    } else {
+        (s.parse::<f64>().unwrap_or(0.0) * 1000.0).round() as u64
+    }
+}
+
+pub fn parse_memory_bytes(raw: &str) -> u64 {
+    let s = raw.trim();
+    let units: &[(&str, f64)] = &[
+        ("Ki", 1024.0),
+        ("Mi", 1024.0 * 1024.0),
+        ("Gi", 1024.0 * 1024.0 * 1024.0),
+        ("Ti", 1024.0 * 1024.0 * 1024.0 * 1024.0),
+        ("K", 1000.0),
+        ("M", 1000.0 * 1000.0),
+        ("G", 1000.0 * 1000.0 * 1000.0),
+        ("T", 1000.0 * 1000.0 * 1000.0 * 1000.0),
+    ];
+    for (suffix, mult) in units {
+        if let Some(num) = s.strip_suffix(suffix) {
+            return (num.parse::<f64>().unwrap_or(0.0) * mult).round() as u64;
+        }
+    }
+    s.parse::<u64>().unwrap_or(0)
+}
 
 /// Shared application state for the Axum HTTP server.
 #[derive(Clone)]
@@ -43,6 +154,10 @@ pub struct AppState {
     pub metrics: MetricsRegistry,
     pub rescan_tx: Arc<RwLock<Option<mpsc::Sender<()>>>>,
     pub remediation_policy: Arc<RwLock<RemediationPolicy>>,
+    pub mutation_policy: Arc<RwLock<MutationPolicy>>,
+    pub auto_remediation_policy: Arc<RwLock<AutoRemediationPolicy>>,
+    pub mutation_audit: Arc<RwLock<VecDeque<MutationAuditEntry>>>,
+    pub metrics_history: Arc<RwLock<MetricsHistoryStore>>,
     pub remediations: Arc<RwLock<Vec<RemediationRecord>>>,
     pub silences: Arc<RwLock<HashMap<String, IncidentSilence>>>,
     pub shutdown_tx: watch::Sender<bool>,
@@ -51,10 +166,51 @@ pub struct AppState {
     pub api_token: Option<String>,
 }
 
-fn remediation_enabled_from_env() -> bool {
-    std::env::var("KUBEGUARD_REMEDIATION_ENABLED")
+fn env_bool(name: &str) -> bool {
+    std::env::var(name)
         .map(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "true" | "1" | "yes"))
         .unwrap_or(false)
+}
+
+fn remediation_enabled_from_env() -> bool {
+    env_bool("KUBEGUARD_REMEDIATION_ENABLED")
+}
+
+fn mutation_policy_from_env(api_token: &Option<String>) -> MutationPolicy {
+    let enabled = env_bool("KUBEGUARD_MUTATIONS_ENABLED");
+    let allow_unauthenticated = env_bool("KUBEGUARD_ALLOW_UNAUTHENTICATED_MUTATIONS");
+    let token_configured = api_token.is_some();
+    let effective_enabled = enabled && (token_configured || allow_unauthenticated);
+    let exec_enabled = effective_enabled
+        && std::env::var("KUBEGUARD_EXEC_ENABLED")
+            .map(|v| !matches!(v.trim().to_ascii_lowercase().as_str(), "false" | "0" | "no"))
+            .unwrap_or(true);
+    let protected_namespaces = std::env::var("KUBEGUARD_PROTECTED_NAMESPACES")
+        .ok()
+        .map(|raw| {
+            raw.split(',')
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+                .collect::<Vec<_>>()
+        })
+        .filter(|v| !v.is_empty())
+        .unwrap_or_else(|| MutationPolicy::default().protected_namespaces);
+
+    MutationPolicy {
+        enabled,
+        token_configured,
+        allow_unauthenticated,
+        effective_enabled,
+        protected_namespaces,
+        exec_enabled,
+    }
+}
+
+fn auto_remediation_policy_from_env() -> AutoRemediationPolicy {
+    AutoRemediationPolicy {
+        enabled: env_bool("KUBEGUARD_AUTO_REMEDIATION_ENABLED"),
+        ..AutoRemediationPolicy::default()
+    }
 }
 
 fn api_token_from_env() -> Option<String> {
@@ -87,6 +243,9 @@ impl AppState {
         let initial_snap = Arc::new(MonitorSnapshot::default());
         let initial_json =
             Arc::new(serde_json::to_string(&*initial_snap).unwrap_or_else(|_| "{}".to_string()));
+        let api_token = api_token_from_env();
+        let mutation_policy = mutation_policy_from_env(&api_token);
+        let auto_remediation_policy = auto_remediation_policy_from_env();
         Self {
             k8s_client: Arc::new(RwLock::new(k8s_client)),
             cluster_info: Arc::new(RwLock::new(cluster_info)),
@@ -97,12 +256,16 @@ impl AppState {
             metrics: MetricsRegistry::new(),
             rescan_tx: Arc::new(RwLock::new(None)),
             remediation_policy: Arc::new(RwLock::new(policy)),
+            mutation_policy: Arc::new(RwLock::new(mutation_policy)),
+            auto_remediation_policy: Arc::new(RwLock::new(auto_remediation_policy)),
+            mutation_audit: Arc::new(RwLock::new(VecDeque::new())),
+            metrics_history: Arc::new(RwLock::new(MetricsHistoryStore::default())),
             remediations: Arc::new(RwLock::new(Vec::new())),
             silences: Arc::new(RwLock::new(HashMap::new())),
             shutdown_tx,
             shutdown_rx,
             default_namespace: default_namespace_from_env(),
-            api_token: api_token_from_env(),
+            api_token,
         }
     }
 
@@ -241,8 +404,49 @@ pub fn build_router(state: AppState) -> Router {
         )
         .route("/api/resources", get(resources::api_resources))
         .route("/api/resource/yaml", get(resources::api_resource_yaml))
+        .route("/api/resources/apply", post(mutations::api_apply_yaml))
+        .route(
+            "/api/resources/yaml",
+            axum::routing::put(mutations::api_replace_yaml),
+        )
+        .route("/api/resources", delete(mutations::api_delete_resource))
+        .route(
+            "/api/resources/quick",
+            axum::routing::patch(mutations::api_quick_patch),
+        )
+        .route(
+            "/api/resources/blast-radius",
+            get(mutations::api_blast_radius),
+        )
+        .route("/api/audit", get(mutations::api_audit_list))
+        .route("/api/metrics/history", get(resources::api_metrics_history))
         .route("/api/topology", get(resources::api_topology))
         .route("/api/hygiene", get(resources::api_hygiene))
+        .route("/api/hygiene/fix", post(hygiene::api_hygiene_fix))
+        .route("/api/hygiene/prune", post(hygiene::api_hygiene_prune))
+        .route("/api/nodes/:name/cordon", post(nodes::api_cordon_node))
+        .route("/api/nodes/:name/uncordon", post(nodes::api_uncordon_node))
+        .route("/api/nodes/:name/drain", post(nodes::api_drain_node))
+        .route(
+            "/api/nodes/:name/metadata",
+            axum::routing::patch(nodes::api_patch_node_metadata),
+        )
+        .route(
+            "/api/workloads/:namespace/:name/revisions",
+            get(workloads::api_deployment_revisions),
+        )
+        .route(
+            "/api/workloads/:namespace/:name/rollback",
+            post(workloads::api_deployment_rollback),
+        )
+        .route(
+            "/api/policies/kill-switch",
+            post(status::api_set_kill_switch),
+        )
+        .route(
+            "/api/policies/auto-remediation",
+            axum::routing::put(status::api_update_auto_remediation_policy),
+        )
         .route("/api/events/stream", get(events::api_events_stream))
         .route("/api/events", get(events::api_resource_events))
         .route("/api/timeline", get(events::api_timeline))
@@ -250,6 +454,10 @@ pub fn build_router(state: AppState) -> Router {
         .route(
             "/api/pods/:namespace/:name/logs/stream",
             get(logs::api_pod_logs_stream),
+        )
+        .route(
+            "/api/pods/:namespace/:name/exec",
+            get(exec::api_pod_exec_ws),
         )
         .fallback(static_handler)
         .layer(middleware::from_fn_with_state(

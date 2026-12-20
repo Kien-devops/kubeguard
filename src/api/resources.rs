@@ -83,6 +83,11 @@ pub async fn api_hygiene(State(state): State<AppState>) -> impl IntoResponse {
     }))
 }
 
+pub async fn api_metrics_history(State(state): State<AppState>) -> impl IntoResponse {
+    let history = state.metrics_history.read().await.snapshot();
+    Json(history)
+}
+
 #[derive(Debug, Deserialize)]
 pub struct ResourceYamlQuery {
     pub kind: String,
